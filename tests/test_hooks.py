@@ -2,6 +2,7 @@
 
 Run with: /usr/bin/python3 -I test_hooks.py
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -553,6 +554,30 @@ class ContextCapHook(unittest.TestCase):
         start = self.call('mcp__ccd_session__start_session', prompt='Handoff 1: carry on with task 4')
         self.assertEqual(self.run_hook([self.assistant(310_000, start)]), (0, ''))
 
+    LEDGER_EDITS = ({'file_path': '/tmp/run.md', 'old_string': 'Open: x', 'new_string': '- Handoff 1: 12:00'},
+                    {'file_path': '/tmp/run.md', 'old_string': 'Open: x', 'new_string': 'Next: plan the handoff'},
+                    {'file_path': '/tmp/run.md', 'old_string': '- Handoff 1: 12:00\nOpen: x',
+                     'new_string': '- Handoff 1: 12:00\nOpen: y'})
+
+    def test_a_ledger_handoff_line_edit_counts(self):
+        self.assertEqual(self.run_hook([self.assistant(310_000, self.call('Edit', **self.LEDGER_EDITS[0]))]), (0, ''))
+
+    def test_a_ledger_handoff_line_echo_counts(self):
+        echo = self.call('Bash', command="echo '- Handoff 1: 12:00' >> /tmp/run.md")
+        self.assertEqual(self.run_hook([self.assistant(310_000, echo)]), (0, ''))
+
+    def test_holds_when_a_grep_only_reads_a_handoff_line(self):
+        grep = self.call('Bash', command="grep -n 'Handoff 1:' ~/.claude/workflow-archive/run.md")
+        self.assert_holds(self.run_hook([self.assistant(310_000, grep)]), self.CAP_REASON.format(310))
+
+    def test_holds_when_an_edit_only_mentions_a_handoff_line(self):
+        rows = [self.assistant(310_000, self.call('Edit', **self.LEDGER_EDITS[1]))]
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310))
+
+    def test_holds_when_an_edit_keeps_an_old_handoff_line(self):
+        rows = [self.assistant(310_000, self.call('Edit', **self.LEDGER_EDITS[2]))]
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310))
+
     def test_holds_when_only_the_question_text_mentions_a_handoff(self):
         rows = [self.assistant(310_000, self.wrap_up('Yes', 'No', ask='Ready for the hand-off?'))]
         self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310))
@@ -598,10 +623,22 @@ class ContextCapHook(unittest.TestCase):
         with open(REPORTER) as f:
             reporter = set(f.read().splitlines())
         for name in ('CONTEXT_CAP', 'OFFER_STEP', 'COMPACT_AT', 'OFFER_LABEL', 'ASK_USER', 'WRAP_UP',
-                     'START_SESSION', 'HANDOFF_MARKER'):
+                     'START_SESSION', 'HANDOFF_MARKER', 'LEDGER_HANDOFF'):
             lines = [line for line in hook if line.startswith(f'{name} =')]
             self.assertEqual(len(lines), 1, name)
             self.assertIn(lines[0], reporter, name)
+        modules = []
+        for name, path in (('reporter', REPORTER), ('hook', CONTEXT_CAP_HOOK)):
+            spec = importlib.util.spec_from_file_location(name, path)
+            modules.append(importlib.util.module_from_spec(spec))
+            spec.loader.exec_module(modules[-1])
+        blocks = [self.call('Edit', **edit) for edit in self.LEDGER_EDITS] + [
+            self.call('Bash', command="echo '- Handoff 1: 12:00' >> /tmp/run.md"),
+            self.call('Bash', command="grep -n 'Handoff 1:' /tmp/run.md")]
+        for block in blocks:
+            self.assertEqual(modules[0].added_handoffs(block), modules[1].added_handoffs(block), block)
+        for row in ({}, {'sessionId': 'abc'}, {'sessionId': 'other'}):
+            self.assertEqual(modules[0].own_row(row, '/p/abc.jsonl'), modules[1].own_row(row, '/p/abc.jsonl'), row)
 
 
 if __name__ == '__main__':

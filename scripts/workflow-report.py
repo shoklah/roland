@@ -2,7 +2,7 @@
 """Read-only report over Claude Code transcripts and the workflow run log.
 
 Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--agents DIR] [--export-stamp FILE]
-                          [--cache DIR] [--no-cache] [--backfill FILE]
+                          [--cache DIR] [--no-cache] [--backfill FILE] [--accounts FILE]
                           [--brief | --health | --schema | --json | --goals | --html [FILE]]
                           [--changed-since CURSOR] [--now ISO]
 
@@ -11,6 +11,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
   --backfill  approved headline, spec and goal for older records, one JSON object per line keyed by date, project
               and branch; a later line replaces an earlier one whole, so a correction restates every fact; a record's
               own fact wins (default ~/.claude/workflow-log-backfill.jsonl)
+  --accounts  account labels, a JSON object mapping an organisation uuid to its label; it holds personal data
+              (default ~/.claude/workflow-accounts.json)
   --agents    installed agent files, whose model and effort pins --health checks (default ~/.claude/agents)
   --export-stamp  the public template's last export, {"repo", "sha", "date"}, which --brief compares with
               origin/main (default ~/.claude/workflow-export.json)
@@ -28,7 +30,9 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               with no plan-simplifier since the previous plan review, for this week's typed triggers whose skill
               never loaded, for this week's sessions outside every run with no startup guidelines, and for this
               week's main transcripts whose turns ended past the context cap with no handoff offer, then one for
-              each model the transcripts used that PRICES lacks (unpriced_model), or "Health: no problems"; for
+              an unreadable --accounts file (account_labels_unreadable), one for each account with rows since
+              --since and no label (account_unlabeled) and one for each model the transcripts used that PRICES
+              lacks (unpriced_model), or "Health: no problems"; for
               schema 2 runs it also checks the steps against the launched agents, their count lines, the agents'
               pinned model, effort and skills, and the skills the run's path requires, for schema 3 plan runs a
               required offer with no entry, and for schema 4 records each step's agent id against the launched
@@ -46,8 +50,10 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               bumps it), "generated", "since", "now", "categories" (the finding category list, with its version,
               tie-break rule, validity definitions and areas), "stage_table" (the main session's recommended model and
               effort, by path and stage), "changes" (the workflow's major changes, each with the day it was installed,
-              its title and its PR), "runs" (each record in range as written, its headline, spec and goal, its
-              window and what the window,
+              its title and its PR), "accounts" (each account any transcript row belongs to, oldest first: its
+              key, label, newest reading's plan name, whether that reading has a Fable limit, null with no reading,
+              and its first and last row times), "runs" (each record in range as written, its headline, spec and
+              goal, its window and what the window,
               over a handed-off run's whole chain of transcripts, shows: dispatches, skills, refusals, models, tokens
               and cost, advisor, its spend by phase, its main calls' context (with context.handoff_to, the key of the
               session handed off to), tool-result characters by call class and
@@ -67,7 +73,12 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               run, session, phase, dispatch and tied step carries fable_pct and all_pct, its estimated share of the
               week's Fable and all-models limits from list-price cost at the weekly rates totals.usage fits;
               totals.weeks and the scoreboard rows carry them summed over their known parts, with pct_unknown, how
-              many parts were left out. Every
+              many parts were left out; no sum adds two accounts' points or percentages, so every percentage sum
+              carries pct_by_account and every points sum points_by_account, one entry per account by its key, and a
+              sum over two accounts is null beside them; each run and session lists the keys of the accounts its
+              rows used under "accounts", and the top-level "accounts" names each account by key and label; each
+              totals.usage row carries its account's key under "account", is dated by that account's week, its start
+              the reset to the minute, and says under "fable_limit" whether that week has a Fable limit. Every
               transcript row belongs to one run or to its transcript's session, so every total but totals.usage,
               the account-wide calibration, is a sum over the runs and sessions exported. It holds personal data:
               print it, never write it into a repo
@@ -96,6 +107,7 @@ import hashlib
 import heapq
 import html
 import json
+import math
 import os
 import re
 import statistics
@@ -327,7 +339,8 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-11-22', 'Plan pairs: plan writing at medium and xhigh on the same spec', 'claude-workflow#62'),
            ('2026-11-22', 'A fix-check verdict gets a ledger line per finding', 'claude-workflow#63'),
            ('2026-11-22', 'Advisor trial ends', 'claude-workflow#65'),
-           ('2026-11-23', 'Lean handoff; design and plan seats at medium effort', 'claude-workflow#67'))
+           ('2026-11-23', 'Lean handoff; design and plan seats at medium effort', 'claude-workflow#67'),
+           ('2026-11-28', 'A quota handoff to another account', 'claude-workflow#70'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -384,6 +397,9 @@ MIN_CHUNKS = 3
 # A start_session brief that starts with this hands its run off to the new session, when its result names a session;
 # the new session's first user row holds the brief.
 HANDOFF_MARKER = re.compile(r'^Handoff \d+:')
+# A ledger line that hands a run off, a leading list marker allowed, and its label; with added_handoffs, copied in
+# hooks/remind-context-cap.py: keep them the same.
+LEDGER_HANDOFF = re.compile(r'^(?:[-*] )?(Handoff \d+):', re.M)
 SESSION_ID = re.compile(r'session_id: local_([0-9a-f-]+)')
 # The context cap in claude-md/agentic-workflow.md's **Context cap** bullet, and what a handoff offer is and how far
 # it moves the next one's threshold, copied in hooks/remind-context-cap.py: keep them the same.
@@ -448,13 +464,14 @@ RUN_LOG = 'workflow-log.jsonl'
 # Only lines matching this can hold a dispatch, a simplify call, a record write, the startup block, an error, a skill
 # load (the hook's using-superpowers block included, which it prints alone when the karpathy file is unreadable), a
 # typed trigger, a spec or plan write, a session title, a handoff, a compaction, a handoff offer, a turn end, the
-# Stop hook's blocking error before it or a goal line. A typed command shows as <command-name>/name</command-name>.
+# Stop hook's blocking error before it, a goal line or a ledger handoff line. A typed command shows as
+# <command-name>/name</command-name>.
 HEALTH_NEEDLES = (b'"Agent"', b'simplify', b'workflow-log.jsonl', b'karpathy-guidelines-session-start',
                   b'using-superpowers-session-start',
                   b'"is_error":true', b'"is_error": true', b'Base directory for this skill', b'rill me',
                   b'command-name', b'docs/superpowers/', b'"custom-title"', b'start_session',
                   b'isCompactSummary', b'wrap_up', b'AskUserQuestion', b'stop_hook_summary', b'hook_blocking_error',
-                  b'"Goal:', b'\\nGoal:')
+                  b'"Goal:', b'\\nGoal:', b'Handoff ')
 SKILL_LOADED = 'Base directory for this skill: '
 SPECS_AND_PLANS = {'spec': 'docs/superpowers/specs/', 'plan': 'docs/superpowers/plans/'}
 GOAL_LINE = re.compile(r'^Goal: *(.+?) *$', re.M)  # plain only, so a plan header's **Goal:** line is never a goal
@@ -520,11 +537,15 @@ RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
 # Each stage table with its install day, oldest first; the first has none.
 STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED), (PLAN_EFFORT_FROM, RECOMMENDED))
 JSON_VERSION = 1
-CACHE_VERSION = 14
+CACHE_VERSION = 18
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
+GRIDS = {}  # account key -> (timestamps, minute resets) of its readings whose reset parses; report_data sets it first
 RATES = {}  # rates_of(totals.usage), which report_data sets first thing; empty until then, so every estimate is null
+NO_FABLE = set()  # (account key, week ISO date) of each account week with no Fable limit; report_data sets it with RATES
+WEEK = datetime.timedelta(days=7)
 LIMITS = ('fable_pct', 'all_pct')  # the two estimated shares of the weekly limits
+POINTS = ('fable_points', 'all_points')  # a run's two record points
 
 
 def parse_time(value):
@@ -627,10 +648,23 @@ def usage_iterations(msg):
     return usage, [i for i in usage.get('iterations') or [] if isinstance(i, dict)]
 
 
-def week_of(timestamp):
-    """The week_start of a transcript timestamp, or None when it does not parse."""
+def pct_entry(value):
+    """A fresh fable_pct and all_pct both value, with an empty pct_by_account."""
+    return dict(dict.fromkeys(LIMITS, value), pct_by_account=[])
+
+
+def week_of(timestamp, account):
+    """The start of the week of the account with key account holding a transcript timestamp, or None when it does not
+    parse: with a grid in GRIDS for account, its reset at or before the timestamp, else its first, stepped back by
+    whole weeks to at or before it; else its week_start."""
     t = parse_time(timestamp)
-    return None if t is None else week_start(t)
+    if t is None:
+        return None
+    if account not in GRIDS:
+        return week_start(t)
+    times, resets = GRIDS[account]
+    r = resets[max(bisect.bisect_right(times, timestamp) - 1, 0)]
+    return r - math.ceil((r - t) / WEEK) * WEEK
 
 
 def split_iterations(msg):
@@ -657,7 +691,7 @@ class Transcripts:
         self.spent_ids = shared.spent_ids if shared else set()
         self.tokens = {label: 0 for label, _ in TOKENS}
         self.advisor_cost = 0.0
-        self.advisor_pct = dict.fromkeys(LIMITS, 0.0)
+        self.advisor_pct = pct_entry(0.0)
         self.models = {}
         self.unpriced = shared.unpriced if shared else set()  # the models, DATE_SUFFIX stripped, used with no price
         self.efforts = {}
@@ -682,14 +716,11 @@ class Transcripts:
         self.wrap_up_ask = 0
         self.assistant_rows = 0  # the assistant rows counted, before the dedup by message id
         self.last = None  # the greatest timestamp of the rows read, the since/now filter aside
+        self.accounts = {}  # the account keys of the kept rows, as keys in order of first kept row
 
     def read_file(self, path, role, stats):
-        if self.since is not None:
-            try:
-                if os.path.getmtime(path) < self.since.timestamp():
-                    return
-            except OSError:
-                return
+        if stale(path, self.since):
+            return
         main = role is None
         file_calls = 0
         file_notes = set()
@@ -702,19 +733,21 @@ class Transcripts:
         if parsed['last'] is not None and (self.last is None or parsed['last'] > self.last):
             self.last = parsed['last']
         typed_human = typed_plain = 0
-        for row in parsed['rows']:
+        for row, org in zip(parsed['rows'], row_orgs(path)):
             t = parse_time(row.get('timestamp'))
             in_range = t is None or not (self.since is not None and t < self.since or self.now is not None and t > self.now)
             kind = row.get('type')
             kept = in_range and (self.keep is None or self.keep(row['timestamp']))
             phase = self.phase_of(path, row['timestamp']) if kept and kind == 'assistant' and self.phase_of else None
+            account = account_key(org)
             if kind == 'assistant':
-                self.pick_spend(row, kept, file_spend, phase, main)
+                self.pick_spend(row, kept, file_spend, phase, main, account)
             if not kept:
                 continue
+            self.accounts.setdefault(account)
             if kind == 'assistant':
                 self.assistant_rows += 1
-                file_calls += self.assistant(row, t, role, main, file_notes, phase)
+                file_calls += self.assistant(row, t, role, main, file_notes, phase, account)
             elif kind == 'attachment':
                 self.hook(row.get('attachment'))
             elif kind == 'user' and main and 'results' in row:
@@ -730,10 +763,10 @@ class Transcripts:
                     typed_human += 1
                 else:
                     typed_plain += 1
-        for mid, (_, model, own, kept, phase, timestamp) in file_spend.items():
+        for mid, (_, model, own, kept, phase, timestamp, account) in file_spend.items():
             if kept and mid not in self.spent_ids:
                 self.spent_ids.add(mid)
-                self.count(model, own, phase, main, timestamp)
+                self.count(model, own, phase, main, timestamp, account)
         # Transcripts since Claude Code 2.1.187 mark typed rows origin.kind "human"; rows without it there are
         # injected (reminders, task notifications, resumes). Older transcripts have no origin at all.
         self.typed += typed_human if has_origin else typed_plain
@@ -741,14 +774,14 @@ class Transcripts:
         self.changed += sum(1 for _, _, changed in file_notes if changed == 'yes')
         self.missing += max(0, file_calls - len(file_notes))
 
-    def count(self, model, own, phase, main, timestamp):
-        """Spend a message's own iterations in phase, in the week of its timestamp, and in a main transcript add its
-        context."""
-        self.spend(model, own, week_of(timestamp), phase)
+    def count(self, model, own, phase, main, timestamp, account):
+        """Spend a message's own iterations, made on the account with key account, in phase, in the week of its
+        timestamp, and in a main transcript add its context."""
+        self.spend(model, own, timestamp, phase, account)
         if main:
             self.contexts.append((timestamp, context_tokens(own)))
 
-    def pick_spend(self, row, kept, file_spend, phase, main):
+    def pick_spend(self, row, kept, file_spend, phase, main, account):
         """Count an assistant row's own iterations now, in phase, and in a main transcript its context, when it has no
         message id and kept is true, else keep it in file_spend when it is its message's row with the most output
         tokens so far."""
@@ -762,13 +795,13 @@ class Transcripts:
         timestamp = field(row, 'timestamp', str, None)
         if not mid:
             if kept:
-                self.count(model, own, phase, main, timestamp)
+                self.count(model, own, phase, main, timestamp, account)
             return
         output = sum(num(i.get('output_tokens')) for i in own)
         if mid not in file_spend or output > file_spend[mid][0]:
-            file_spend[mid] = (output, model, own, kept, phase, timestamp)
+            file_spend[mid] = (output, model, own, kept, phase, timestamp, account)
 
-    def assistant(self, row, t, role, main, file_notes, phase):
+    def assistant(self, row, t, role, main, file_notes, phase, account):
         msg = row.get('message')
         if not isinstance(msg, dict):
             return 0
@@ -815,18 +848,18 @@ class Transcripts:
                 phase_advisor['calls'] += 1
                 phase_advisor['cost'] += spent
                 advisors.append(phase_advisor)
-            self.add_pct(advisors, advisor_model, dollars, week)
+            self.add_pct(advisors, advisor_model, dollars, week_of(row['timestamp'], account), account)
             self.advisor_cost += spent
             if week is not None:
                 self.week_advisor[week] = self.week_advisor.get(week, 0.0) + spent
         return len(advisor)
 
-    def spend(self, model, own, week, phase=None):
-        """Count the executor's own iterations own on model, in phase when it is not None, and on Fable toward week's
-        Fable use."""
+    def spend(self, model, own, timestamp, phase, account):
+        """Count the executor's own iterations own on model, made at timestamp on the account with key account, in
+        phase when it is not None, and on Fable toward its week's Fable use."""
         if model not in self.models:
             priced = cost({}, model)
-            self.models[model] = dict({label: 0 for label, _ in TOKENS}, cost=priced, **dict.fromkeys(LIMITS, 0.0))
+            self.models[model] = dict({label: 0 for label, _ in TOKENS}, cost=priced, **pct_entry(0.0))
         entry, part = self.models[model], None
         if phase is not None:
             part = self.phase(phase)['models'].get(model)
@@ -834,7 +867,7 @@ class Transcripts:
                 start = None if entry['cost'] is None else 0.0
                 part = self.phases[phase]['models'][model] = dict(
                     {label: 0 for label, _ in TOKENS}, cost=start, cost_by_kind=kind_costs({}, model),
-                    **dict.fromkeys(LIMITS, 0.0))
+                    **pct_entry(0.0))
         entries = [entry] if part is None else [entry, part]
         for i in own:
             for token, name in TOKENS:
@@ -843,8 +876,7 @@ class Transcripts:
                     e[token] += n
         if entry['cost'] is None:
             if self.note_unpriced(model, own):
-                for e in entries:
-                    e.update(dict.fromkeys(LIMITS))
+                self.add_pct(entries, model, None, week_of(timestamp, account), account)
             return
         spent = 0.0
         for i in own:
@@ -855,15 +887,19 @@ class Transcripts:
                     part['cost_by_kind'][kind] += dollars
         for e in entries:
             e['cost'] += spent
-        self.add_pct(entries, model, spent, week)
-        if week is not None and model.startswith('claude-fable'):
+        self.add_pct(entries, model, spent, week_of(timestamp, account), account)
+        t = parse_time(timestamp) if model.startswith('claude-fable') else None
+        if t is not None:
+            week = week_start(t)
             self.week_fable[week] = self.week_fable.get(week, 0.0) + spent
 
-    def add_pct(self, entries, model, dollars, week):
-        """Add dollars spent on model in week, None when unpriced, to each entry's fable_pct and all_pct at the week's
-        RATES: a Fable dollar counts toward both limits, any other only toward all models. A limit whose share is
-        unknown becomes None and stays None."""
-        rates = RATES.get(week.date().isoformat()) if week is not None else None
+    def add_pct(self, entries, model, dollars, week, account):
+        """Add dollars spent on model in week, an account week of the account with key account, None when unpriced, to
+        each entry's pct_by_account entry of that account at that account week's RATES, and refold the entry: a Fable
+        dollar counts toward both limits, any other only toward all models, and none toward Fable in a NO_FABLE week. A
+        limit whose share is unknown becomes None and stays None."""
+        day = week.date().isoformat() if week is not None else None
+        rates = RATES.get((account, day))
         fable_rate, all_fable_rate, all_other_rate = rates or (None, None, None)
 
         def share(rate):
@@ -873,9 +909,16 @@ class Transcripts:
             shares = {'fable_pct': share(fable_rate), 'all_pct': share(all_fable_rate)}
         else:
             shares = {'fable_pct': None if dollars is None else 0.0, 'all_pct': share(all_other_rate)}
-        for limit, value in shares.items():
-            for e in entries:
-                e[limit] = None if e[limit] is None or value is None else e[limit] + value
+        if (account, day) in NO_FABLE:
+            shares['fable_pct'] = None
+        for e in entries:
+            part = next((p for p in e['pct_by_account'] if p['account'] == account), None)
+            if part is None:
+                part = {'account': account, **dict.fromkeys(LIMITS, 0.0)}
+                e['pct_by_account'].append(part)
+            for limit, value in shares.items():
+                part[limit] = None if part[limit] is None or value is None else part[limit] + value
+            e.update(fold_by({p['account']: p for p in e['pct_by_account']}, LIMITS, 'pct_by_account'))
 
     def note_unpriced(self, model, own):
         """Note model, which PRICES lacks, as used when any of the usages own has a token, and say whether it was."""
@@ -886,8 +929,7 @@ class Transcripts:
 
     def phase(self, name):
         """The models and advisor counted in phase name so far."""
-        return self.phases.setdefault(name, {'models': {}, 'advisor': {'calls': 0, 'cost': 0.0,
-                                                                       **dict.fromkeys(LIMITS, 0.0)}})
+        return self.phases.setdefault(name, {'models': {}, 'advisor': {'calls': 0, 'cost': 0.0, **pct_entry(0.0)}})
 
     def phase_list(self):
         """The phases value of --json: one entry per phase that counted a message, in PHASES order."""
@@ -969,9 +1011,12 @@ def usage_rows(path):
     block also its tool_class and its file, a user row's tool_result blocks their id and characters, and the reading
     of one answering an earlier USAGE_TOOL call when it parses, and a row it ignores is dropped; has_origin is
     whether any row has an origin, last the greatest row timestamp, first the least, cwd the cwd of the first row
-    with a non-empty string one, and skipped the lines that are not objects."""
+    with a non-empty string one, and skipped the lines that are not objects. Each kept row's org is the organisation
+    of the latest credential_org row before it in file order, else of the file's first, else None; orgs is
+    [(timestamp, org)] of the credential_org rows in file order."""
     stats = {'skipped': 0}
     rows, has_origin, last, first, cwd = [], False, None, None, None
+    orgs, kept_orgs = [], []  # kept_orgs: each kept row's org so far, None before the first credential_org row
     usage_calls = set()  # the ids of the USAGE_TOOL calls read so far
     for row in read_jsonl(path, stats):
         has_origin = has_origin or isinstance(row.get('origin'), dict)
@@ -981,7 +1026,10 @@ def usage_rows(path):
         if cwd is None and isinstance(row.get('cwd'), str) and row['cwd']:
             cwd = row['cwd']
         kind, msg, att = row.get('type'), row.get('message'), row.get('attachment')
-        if kind == 'assistant' and isinstance(msg, dict):
+        if (kind == 'attachment' and isinstance(att, dict) and att.get('type') == 'credential_org'
+                and isinstance(att.get('organizationUuid'), str)):
+            orgs.append((timestamp, att['organizationUuid']))
+        elif kind == 'assistant' and isinstance(msg, dict):
             content = []
             for block in field(msg, 'content', list, []):
                 btype = block.get('type') if isinstance(block, dict) else None
@@ -1028,27 +1076,141 @@ def usage_rows(path):
                     results.append(result)
             if results:
                 rows.append({'type': kind, 'timestamp': timestamp, 'results': results})
-    return {'rows': rows, 'has_origin': has_origin, 'last': last, 'first': first, 'cwd': cwd,
+        kept_orgs += [orgs[-1][1] if orgs else None] * (len(rows) - len(kept_orgs))
+    for row, org in zip(rows, kept_orgs):
+        row['org'] = org or (orgs[0][1] if orgs else None)
+    return {'rows': rows, 'has_origin': has_origin, 'last': last, 'first': first, 'cwd': cwd, 'orgs': orgs,
             'skipped': stats['skipped']}
 
 
 def usage_reading(text):
-    """{'fable', 'all'}: the int percentUsed of the windows labelled with Fable and with all models in the text of a
-    USAGE_TOOL result, or None when it does not parse, its plan's status is not "ok" or either is missing."""
+    """{'fable', 'all', 'plan', 'reset'} of the text of a USAGE_TOOL result: the int percentUsed of the windows
+    labelled with Fable, None without one, and with all models, the plan's name and the all-models window's resetsAt
+    when they are strings; None when it does not parse, its plan's status is not "ok", the all-models window is
+    missing or a percentUsed is not an int."""
     try:
         plan = json.loads(text)['plan']
         windows = plan['windows'] if plan['status'] == 'ok' else []
-        found = {key: next((w['percentUsed'] for w in windows if word in w['label']), None)
-                 for key, word in (('fable', 'Fable'), ('all', 'all models'))}
+        fable, every = (next((w for w in windows if word in w['label']), None) for word in ('Fable', 'all models'))
+        found = {'fable': fable and fable['percentUsed'], 'all': every['percentUsed'],
+                 'plan': field(plan, 'plan', str, None), 'reset': field(every, 'resetsAt', str, None)}
     except (ValueError, LookupError, TypeError, RecursionError):
         return None
-    return found if all(type(v) is int for v in found.values()) else None
+    return found if type(found['all']) is int and (found['fable'] is None or type(found['fable']) is int) else None
 
 
 @functools.lru_cache(maxsize=None)
 def file_usage(path):
     """usage_rows(path) through the parse cache."""
     return cached(path, 'usage', lambda: usage_rows(path))
+
+
+@functools.lru_cache(maxsize=None)
+def account_key(org):
+    """An account's key: unit_key of its organisation, None for none."""
+    return None if org is None else unit_key(org)
+
+
+@functools.lru_cache(maxsize=None)
+def original_org(projects_root):
+    """The organisation of the credential_org row with the least timestamp over all main transcripts, else None."""
+    found = min(((ts, org) for p in main_transcripts(projects_root) for ts, org in file_usage(p)['orgs']
+                 if isinstance(ts, str)), default=None)
+    return found[1] if found else None
+
+
+def latest_at(items, accepts):
+    """The last of items, (timestamp, ...) tuples in time order, whose timestamp accepts(timestamp) is true, else the
+    first; None with no item."""
+    return next((item for item in reversed(items) if accepts(item[0])), items[0] if items else None)
+
+
+def org_at(path, timestamp):
+    """The organisation of the transcript at path at timestamp: its latest credential_org row at or before it, else
+    its first, else for a subagent transcript its main transcript's at timestamp, else the original account's."""
+    orgs = file_usage(path)['orgs']
+    if orgs:
+        return latest_at(orgs, lambda ts: isinstance(ts, str) and timestamp is not None and ts <= timestamp)[1]
+    parts = path.split(os.sep)
+    if 'subagents' in parts:
+        i = parts.index('subagents')
+        return org_at(os.sep.join(parts[:i - 1] + [parts[i - 1] + '.jsonl']), timestamp)
+    return original_org(os.path.dirname(os.path.dirname(path)))
+
+
+def read_labels(path):
+    """(labels, readable) of the account labels file at path, a JSON object mapping an organisation uuid to its label:
+    ({}, True) when it is missing, ({}, False) when it is not a JSON object, an entry whose key or label is not a
+    non-empty string left out."""
+    if not os.path.exists(path):
+        return {}, True
+    data = load_json_dict(path)
+    if data is None:
+        return {}, False
+    return {org: label for org, label in data.items() if isinstance(label, str) and org and label}, True
+
+
+def account_facts(paths, now, labels, since=None):
+    """{'key', 'label', 'plan', 'fable_limit', 'first', 'last'} of each account a row of the transcripts paths in
+    since..now belongs to, a credential_org row included, ordered by its first row: its plan and whether it has a
+    Fable limit from its newest reading, None without one, and its label from labels, else its plan's name or
+    'Account', numbered from 2 among the unlabeled accounts sharing that name."""
+    start, end = stamp(since) if since else None, stamp(now)
+    facts = {}  # an organisation -> [first, last, (timestamp, reading) of its newest reading]
+    for path in paths:
+        if stale(path, since):
+            continue
+        parsed = file_usage(path)
+        for timestamp, org, results in ([(row['timestamp'], org, row.get('results', []))
+                                         for row, org in zip(parsed['rows'], row_orgs(path))]
+                                        + [(ts, org, []) for ts, org in parsed['orgs']]):
+            if not isinstance(timestamp, str) or start is not None and timestamp < start or timestamp > end:
+                continue
+            fact = facts.setdefault(org, [timestamp, timestamp, None])
+            fact[0], fact[1] = min(fact[0], timestamp), max(fact[1], timestamp)
+            for result in results:
+                if 'reading' in result and (fact[2] is None or timestamp > fact[2][0]):
+                    fact[2] = (timestamp, result['reading'])
+    accounts, named = [], {}
+    for org, (first, last, newest) in sorted(facts.items(), key=lambda item: item[1][0]):
+        reading = newest[1] if newest else None
+        plan = reading['plan'] if reading else None
+        label = labels.get(org)
+        if label is None:
+            base = plan or 'Account'
+            named[base] = named.get(base, 0) + 1
+            label = base if named[base] == 1 else f'{base} {named[base]}'
+        accounts.append({'key': account_key(org), 'label': label, 'plan': plan,
+                         'fable_limit': None if reading is None else reading['fable'] is not None,
+                         'first': first, 'last': last})
+    return accounts
+
+
+def account_warnings(accounts, labels, readable):
+    """The warnings on the account labels: one when the file is unreadable, then one per account with a key and no
+    label, named by the label it shows under."""
+    keys = {account_key(org) for org in labels}
+    return ([warning(problem('account_labels_unreadable',
+                             'the --accounts labels file is not a JSON object; every account shows unlabeled'))]
+            if not readable else []) + [
+        warning(problem('account_unlabeled', f'account "{a["label"]}" has no label in the --accounts file'))
+        for a in accounts if a['key'] is not None and a['key'] not in keys]
+
+
+def row_orgs(path):
+    """The organisation of each row of file_usage(path), in order: its own, else org_at the file's first row time."""
+    parsed = file_usage(path)
+    fallback = org_at(path, parsed['first'])
+    return [row['org'] or fallback for row in parsed['rows']]
+
+
+def stale(path, since):
+    """Whether the file at path is older than since, or unreadable, when since is not None: the file's time only
+    screens, as the app rewrites old transcripts' metadata rows."""
+    try:
+        return since is not None and os.path.getmtime(path) < since.timestamp()
+    except OSError:
+        return True
 
 
 def usage_of(main_paths, sub_paths, since, now, stats, keep=None, shared=None, phase_of=None):
@@ -1188,14 +1350,20 @@ def read_transcripts(root, since, now, stats):
     return usage_of(main_transcripts(root), sorted(glob.glob(pattern, recursive=True)), since, now, stats)
 
 
-def read_json_dict(path):
-    """The JSON object in the file at path, or {} when it is missing, unreadable, nested too deep or not an object."""
+def load_json_dict(path):
+    """The JSON object in the file at path, or None when it is missing, unreadable, nested too deep or not an object."""
     try:
         with open(path) as f:
             data = json.load(f)
     except (OSError, ValueError, RecursionError):  # open() raises ValueError for a path with a NUL in it.
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_json_dict(path):
+    """load_json_dict(path), {} for None."""
+    data = load_json_dict(path)
+    return {} if data is None else data
 
 
 def write_atomic(path, text):
@@ -1596,7 +1764,9 @@ def scan_events(path):
     command, its first text that COMMAND matches, ('wrote', path) for a Write or Edit of a spec or plan, ('title',
     text) for a custom-title row, ('start', prompt) for an own_row START_SESSION call with a prompt, whatever its
     result, ('handoff', brief) at the time of any START_SESSION call whose brief starts with HANDOFF_MARKER, a fork's
-    copied one included, added when its result names a session, ('compact', None) for a compaction's summary row,
+    copied one included, added when its result names a session, ('handoff', f'ledger:{label}:{target}') for the first
+    own_row Bash, Edit or Write call that added_handoffs gives label for, target its file_path, or for Bash its command
+    through expand_home, ('compact', None) for a compaction's summary row,
     ('goal', name or None) for each goal_lines line of an own_row assistant text block, ('offer', None) for a WRAP_UP
     call with an action label, or an ASK_USER call with an option label, that OFFER_LABEL matches, and ('turn_end',
     held) for a stop_hook_summary row, held when the line just before it is a Stop hook's hook_blocking_error attachment
@@ -1607,6 +1777,7 @@ def scan_events(path):
     events, launched, startup, timestamp = [], {}, False, ''
     pending = {}  # tool_use id -> its bytes, for Agent dispatches and handoff calls with no result yet
     handoffs = {}  # tool_use id -> its call's timestamp and brief, for the handoff calls among pending
+    ledgered, home = set(), os.path.expanduser('~')  # the ledger handoff labels already written
     try:
         f = open(path, 'rb')
     except OSError:
@@ -1661,6 +1832,12 @@ def scan_events(path):
                         inp = block.get('input')
                         if block.get('type') != 'tool_use' or not isinstance(inp, dict):
                             continue
+                        for label in added_handoffs(block) if own else []:
+                            if label not in ledgered:
+                                ledgered.add(label)
+                                target = (expand_home(inp['command'], home) if block['name'] == 'Bash'
+                                          else field(inp, 'file_path', str, ''))
+                                events.append((timestamp, 'handoff', f'ledger:{label}:{target}'))
                         if block.get('name') == 'Agent' and isinstance(block.get('id'), str):
                             pending[block['id']] = block['id'].encode()
                             kept = {k: field(inp, k, str, None) for k in ('subagent_type', 'model', 'effort',
@@ -1770,6 +1947,29 @@ def bash_reads(command, home):
     return reads
 
 
+def added_handoffs(block):
+    """The LEDGER_HANDOFF labels a Bash, Edit or Write tool_use block adds, each once: those in a Bash command that
+    writes a file (a > or >> redirect, not to a descriptor or /dev/null, or tee), where each quote starts a line since
+    an echo quotes the line it writes, in a Write's content, or in an Edit's new_string that its old_string does not
+    hold."""
+    inp, name = block.get('input'), block.get('name')
+    key = {'Bash': 'command', 'Write': 'content', 'Edit': 'new_string'}.get(name) if isinstance(name, str) else None
+    if block.get('type') != 'tool_use' or not isinstance(inp, dict) or not isinstance(inp.get(key), str):
+        return []
+    if name == 'Bash' and not re.search(r'(?<![\d&>])>>?(?!&|\s*/dev/null)|\btee\b', inp[key]):
+        return []
+    text = re.sub('[\'"]', '\n', inp[key]) if name == 'Bash' else inp[key]
+    old = inp.get('old_string') if name == 'Edit' else None
+    kept = set(LEDGER_HANDOFF.findall(old)) if isinstance(old, str) else set()
+    return [label for label in dict.fromkeys(LEDGER_HANDOFF.findall(text)) if label not in kept]
+
+
+def expand_home(text, home):
+    """text with each word's leading home folder, as HOME_WORD matches it, replaced by home; a word is a run of
+    characters that are not whitespace, a quote, a backtick or =."""
+    return re.sub('[^\\s\'"`=]+', lambda m: HOME_WORD.sub(lambda _: home, m.group()), text)
+
+
 def transcript_title(path):
     """The transcript's last custom title, or None when it has none."""
     return next((value for _, kind, value in reversed(transcript_events(path)[0]) if kind == 'title'), None)
@@ -1818,29 +2018,63 @@ def briefed_map(projects_root, kind):
 
 
 @functools.lru_cache(maxsize=None)
+def ledger_map(projects_root):
+    """{successor path: (predecessor path, timestamp)} for each main transcript no start_session started whose first
+    user text starts with HANDOFF_MARKER: the other main transcript with the latest ledger handoff event of the same
+    label before the successor's first row whose target ties to the brief, through expand_home. The brief's .md paths
+    are the runs from each word start (after whitespace, a quote, a backtick or =) to the next .md, spaces included,
+    so the runs overlap. A target, a Bash command or an Edit or Write's file_path, ties when the brief holds it or it
+    holds one of those paths, so a relative path in the brief ties the absolute file_path ending with it."""
+    mains, home = main_transcripts(projects_root), os.path.expanduser('~')
+    started = briefed_map(projects_root, 'start')
+    writes = [(timestamp, path, value) for path in mains for timestamp, kind, value in transcript_events(path)[0]
+              if kind == 'handoff' and value.startswith('ledger:')]
+    found = {}
+    for successor in mains:
+        marker, first = HANDOFF_MARKER.match(first_user_text(successor)), file_usage(successor)['first']
+        if marker is None or successor in started or first is None:
+            continue
+        brief = expand_home(first_user_text(successor), home)
+        ledgers = re.findall(r'(?<![^\s\'"`=])(?=([^\s\'"`=][^\n]*?\.md))', brief)
+        prefix = f'ledger:{marker.group()}'
+        ties = [(timestamp, path) for timestamp, path, value in writes
+                if path != successor and timestamp < first and value.startswith(prefix)
+                and (value[len(prefix):] in brief or any(ledger in value[len(prefix):] for ledger in ledgers))]
+        if ties:
+            timestamp, path = max(ties)
+            found[successor] = (path, timestamp)
+    return found
+
+
+@functools.lru_cache(maxsize=None)
 def handoff_map(projects_root):
-    """{successor path: (predecessor path, timestamp)} for each handoff in the main transcripts, by briefed_map."""
-    return {successor: (path, timestamp)
-            for successor, (path, timestamp, _) in briefed_map(projects_root, 'handoff').items()}
+    """{successor path: (predecessor path, timestamp)} for each handoff in the main transcripts, by briefed_map, else
+    by ledger_map."""
+    return {**ledger_map(projects_root),
+            **{successor: (path, timestamp)
+               for successor, (path, timestamp, _) in briefed_map(projects_root, 'handoff').items()}}
 
 
 @functools.lru_cache(maxsize=None)
 def starter_map(projects_root):
     """{started path: (starter path, 'handoff' or 'started')} for each start_session call in the main transcripts, by
-    briefed_map: 'handoff' when its brief starts with HANDOFF_MARKER."""
-    return {successor: (path, 'handoff' if HANDOFF_MARKER.match(brief) else 'started')
-            for successor, (path, _, brief) in briefed_map(projects_root, 'start').items()}
+    briefed_map: 'handoff' when its brief starts with HANDOFF_MARKER; and 'handoff' for each ledger_map successor."""
+    return {**{successor: (path, 'handoff') for successor, (path, _) in ledger_map(projects_root).items()},
+            **{successor: (path, 'handoff' if HANDOFF_MARKER.match(brief) else 'started')
+               for successor, (path, _, brief) in briefed_map(projects_root, 'start').items()}}
 
 
 def handoff_to(paths, context):
-    """context with handoff_to, the unit_key of the session its handoff went to from one of paths, the unit's main
-    transcripts, else None; None when context is None."""
+    """context with handoff_to, the unit_key of the session handoff_map ties from one of paths, the unit's main
+    transcripts, at the earliest time at or after its handoff, else None; None when context is None."""
     if context is None:
         return None
+    if context['handoff'] is None:
+        return dict(context, handoff_to=None)
     projects_root = os.path.dirname(os.path.dirname(paths[0]))
-    calls = {(p, context['handoff']) for p in paths}
-    to = next((successor for successor, made in handoff_map(projects_root).items() if made in calls), None)
-    return dict(context, handoff_to=None if to is None else unit_key(to))
+    ties = [(timestamp, successor) for successor, (path, timestamp) in handoff_map(projects_root).items()
+            if path in paths and timestamp >= context['handoff']]
+    return dict(context, handoff_to=unit_key(min(ties)[1]) if ties else None)
 
 
 def chain_paths(path):
@@ -2742,10 +2976,7 @@ def session_warnings(projects_root, spans, now):
                                           f"session {name}: typed '{skill}' but {skill} never loaded", skill=skill)))
         # A session with a run gets the per-run line instead. Its rows say whether it ran this week, since a chat-only
         # session has no events; the file's time only screens, as the app rewrites old transcripts' metadata rows.
-        try:
-            touched = os.path.getmtime(path) >= week.timestamp()
-        except OSError:
-            touched = False
+        touched = not stale(path, week)
         this_week = (file_usage(path)['last'] or '') >= stamp(week)
         if path not in covered and not startup and touched and this_week:
             out.append((path, problem('startup_missing', f'session {name}: startup guidelines missing')))
@@ -3002,9 +3233,10 @@ def template_drift(stamp_path):
             'run /workflow-export')
 
 
-def brief_report(tr, runs, now, records, projects_root, pins, spans, stamp_path):
+def brief_report(tr, runs, now, records, projects_root, pins, spans, stamp_path, label_warns):
     week = week_start(now)
-    warns = warnings(projects_root, runs, now, records, pins, spans) + texts(unpriced_warnings(tr.unpriced))
+    warns = (warnings(projects_root, runs, now, records, pins, spans)
+             + texts(label_warns + unpriced_warnings(tr.unpriced)))
     if warns:
         last = warns[0] + (f' (+{len(warns) - 1} more, run --health)' if len(warns) > 1 else '')
     else:
@@ -3031,8 +3263,35 @@ def pct_sum(values):
 
 
 def pct_sums(parts):
-    """fable_pct and all_pct, each the pct_sum of the parts' own."""
-    return {limit: pct_sum(p[limit] for p in parts) for limit in LIMITS}
+    """fable_pct and all_pct, each the pct_sum of the parts' own within one account, and their pct_by_account."""
+    return merge_by(parts, LIMITS, 'pct_by_account', lambda entries, limit: pct_sum(e[limit] for e in entries))
+
+
+def points_sums(parts):
+    """fable_points and all_points, each the summed known values of the parts within one account, and their
+    points_by_account, an entry with no known value naming no account."""
+    return merge_by(parts, POINTS, 'points_by_account', points, skip_unknown=True)
+
+
+def fold_by(by, keys, list_key):
+    """The values under keys of by, account key -> its values, as one account's: each value of the only account, None
+    with two or more, beside list_key, the list of {'account', <keys>} in by's order."""
+    entries = [{'account': account, **{k: values[k] for k in keys}} for account, values in by.items()]
+    return {**{k: entries[0][k] if len(entries) == 1 else None for k in keys}, list_key: entries}
+
+
+def merge_by(parts, keys, list_key, add, skip_unknown=False):
+    """fold_by of each account's add(entries, key) over the parts' list_key entries of that account, in first-seen
+    order; with no entry, add over the parts themselves beside an empty list. With skip_unknown, as the points folds
+    pass it, an entry with no known value under any key adds nothing and names no account."""
+    by = {}
+    for p in parts:
+        for e in p[list_key]:
+            if not skip_unknown or any(e[k] is not None for k in keys):
+                by.setdefault(e['account'], []).append(e)
+    if not by:
+        return {**{k: add(parts, k) for k in keys}, list_key: []}
+    return fold_by({account: {k: add(entries, k) for k in keys} for account, entries in by.items()}, keys, list_key)
 
 
 def unit_pct(models, advisor):
@@ -3121,29 +3380,31 @@ def unit_phases(path, start, end, unit_path, run_ends=(), chained=True):
     return phase_of
 
 
-def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evidence):
+def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evidence, original):
     """A run's record and what its window shows; the window's facts are None when it has no window. keep_of(main
     transcript path) says whether a row's timestamp in that transcript or its subagents is the run's, its window being
     the first to end among those holding it; seen is the Transcripts whose message ids every unit shares, events the
-    window's events the run owns over its chain, typed the run's typed triggers and git_evidence check_git's usable."""
+    window's events the run owns over its chain, typed the run's typed triggers, git_evidence check_git's usable and
+    original the original account's key. Its record points stand on its window's one account, else original's; over
+    two or more, they are None and points_by_account is the window_points of the window's readings."""
     known = r['_time'] is not None and r['_started'] is not None
     entry = {'record': r['_raw'], 'schema': r['schema'],
-             'steps': [dict(s, time=None, end=None, **dict.fromkeys(LIMITS)) for s in r['steps']],
+             'steps': [dict(s, time=None, end=None, **pct_entry(None)) for s in r['steps']],
              'final_findings': r['final_findings'],
              'simplify': r['simplify'], 'waves': r['waves'], 'kits': r['kits'],
              'kit_checks': r['kit_checks'], 'offers': r['offers'], 'categories': r['categories'],
              'headline': r['headline'], 'spec': r['spec'], 'goal': r['goal'],
-             'fable_points': run_points(r, 'fable_start', 'fable_end'),
-             'all_points': run_points(r, 'all_start', 'all_end'),
              'minutes': (r['_time'] - r['_started']).total_seconds() / 60 if known else None,
              'window': None if span is None else dict(zip(('transcript', 'start', 'end'), span)),
              'warns': texts(warns), 'warnings': warns, 'info': info,
              'later_fixes': [dict(zip(('sha', 'date', 'subject'), fix)) for fix in later_fixes(r)],
              'typed': typed, 'git_evidence': git_evidence,
              'key': unit_key('|'.join(field(r, k, str, '') for k in ('date', 'project', 'branch')))}
-    entry.update(dict.fromkeys(('dispatches', 'skills', 'missing_skills', 'refusals', 'models', 'phases', 'efforts',
-                                'advisor', 'notes', 'main', 'title', 'context', 'tool_results', 'sweeps', *LIMITS)))
+    entry.update(dict.fromkeys(('dispatches', 'skills', 'missing_skills', 'refusals', 'models', 'accounts', 'phases',
+                                'efforts', 'advisor', 'notes', 'main', 'title', 'context', 'tool_results', 'sweeps',
+                                *LIMITS)), pct_by_account=[])
     if span is None:
+        entry.update(record_points(r, original))
         return entry
     path, start, end = span
     chain = chain_windows(path, end)
@@ -3175,9 +3436,10 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
                            'model': sub_model, 'effort': sub_effort, 'skills': agent_skills(sub) if sub else None,
                            'counts': count_line(report, name) if name and report is not None else None,
                            'models': sub_tr.models if sub_tr else None, 'pair': d['pair'],
-                           **(pct_sums(sub_tr.models.values()) if sub_tr else dict.fromkeys(LIMITS))})
+                           **(pct_sums(sub_tr.models.values()) if sub_tr
+                              else pct_entry(None))})
     for i, j in tie_steps(r, span_ds).items():
-        entry['steps'][i].update({k: dispatches[j][k] for k in ('time', 'end', *LIMITS)})
+        entry['steps'][i].update({k: dispatches[j][k] for k in ('time', 'end', *LIMITS, 'pct_by_account')})
         dispatches[j]['step'] = i
     # The simplify step takes its time from the window's simplify call when each is the only one.
     simplify_steps = [i for i, s in enumerate(r['steps']) if s['step'] == 'simplify']
@@ -3193,8 +3455,16 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
         own_events += [e for e in file_events if keep(e[0])]
     skills = [dict(s, step=simplify_step if s['name'] == 'simplify' else None)
               for s in skill_entries(events, main_events, r)]
+    if len(tr.accounts) > 1:
+        readings = sorted((reading for main, main_end in chain
+                           for reading in usage_readings([main], parse_time(main_end)) if keep_of(main)(reading[0])),
+                          key=lambda reading: reading[0])
+        entry.update(fable_points=None, all_points=None, points_by_account=window_points(readings, tr.accounts))
+    else:
+        entry.update(record_points(r, next(iter(tr.accounts), original)))
     entry.update(dispatches=dispatches, skills=skills,
-                 missing_skills=missing, refusals=refusal_counts(events), models=tr.models, phases=tr.phase_list(),
+                 missing_skills=missing, refusals=refusal_counts(events), models=tr.models, accounts=list(tr.accounts),
+                 phases=tr.phase_list(),
                  efforts=tr.efforts, advisor=unit_advisor(tr), notes=unit_notes(tr),
                  **unit_pct(tr.models, tr.advisor_pct),
                  main={'model': model, 'effort': effort}, title=transcript_title(path),
@@ -3203,13 +3473,13 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
     return entry
 
 
-def scoreboard(runs, entries, sessions, advisor):
-    """One row per step kind and per rule, from the runs, their entries, the session entries and the advisor_facts. A
-    schema 1 record adds its final review and simplify, without outcomes."""
+def scoreboard(runs, entries, sessions, advisor, usage):
+    """One row per step kind and per rule, from the runs, their entries, the session entries, the advisor_facts and the
+    totals.usage rows usage. A schema 1 record adds its final review and simplify, without outcomes."""
     board = {kind: {'ran': 0, 'found': 0, 'counts': {}, 'outcomes': {}, 'tokens': {label: 0 for label, _ in TOKENS},
                     'cost': 0.0} for kind in STEP_KINDS}
     # simplify's agents are no step kind, so no dispatch tells its spend.
-    board['simplify'].update(tokens=None, cost=None, **dict.fromkeys((*LIMITS, 'pct_unknown')))
+    board['simplify'].update(tokens=None, cost=None, **dict.fromkeys((*LIMITS, 'pct_unknown')), pct_by_account=[])
     dispatches = {kind: [] for kind in STEP_KINDS}
 
     def add(kind, counts):
@@ -3242,7 +3512,7 @@ def scoreboard(runs, entries, sessions, advisor):
                     row['tokens'][label] += n
     for kind in STEP_KINDS:
         if kind != 'simplify':
-            board[kind].update(pct_total(dispatches[kind]))
+            board[kind].update(pct_total(dispatches[kind], usage))
     tot = group_totals(runs)
     guard = {}
     for unit in entries + sessions:
@@ -3262,16 +3532,44 @@ def scoreboard(runs, entries, sessions, advisor):
     return board
 
 
-def run_points(r, start, end):
+def run_points(r, start, end, account):
     """A run's end - start percentage points, or None when the record lacks either number or the run spans a weekly
-    usage reset: its started and date in different weeks, or, lacking either time, points that went down."""
+    usage reset: its started and date in different weeks of the account with key account, or, lacking either time,
+    points that went down."""
     if not (is_num(r.get(start)) and is_num(r.get(end))):
         return None
     if r['_started'] is not None and r['_time'] is not None:
-        crossed = week_start(r['_started']) != week_start(r['_time'])
+        crossed = week_of(stamp(r['_started']), account) != week_of(stamp(r['_time']), account)
     else:
         crossed = r[end] < r[start]
     return None if crossed else r[end] - r[start]
+
+
+def record_points(r, account):
+    """A run's fable_points and all_points, its run_points on the account with key account, and their
+    points_by_account: one entry of that account, or none when the record has neither number."""
+    found = {'fable_points': run_points(r, 'fable_start', 'fable_end', account),
+             'all_points': run_points(r, 'all_start', 'all_end', account)}
+    has = any(is_num(r.get(start)) and is_num(r.get(end))
+              for start, end in (('fable_start', 'fable_end'), ('all_start', 'all_end')))
+    return dict(found, points_by_account=[{'account': account, **found}] if has else [])
+
+
+def window_points(readings, accounts):
+    """{'account', 'fable_points', 'all_points'} of each of the accounts, then of any other account of the readings, in
+    that order: the last minus the first of its readings, None with under two readings, when they are in different
+    weeks of the account or when the value went down; fable_points also None when either reading has no Fable value."""
+    by = {account: [] for account in accounts}
+    for reading in readings:
+        by.setdefault(reading[3], []).append(reading)
+    found = []
+    for account, own in by.items():
+        first, last = (own[0], own[-1]) if own else (None, None)
+        same = len(own) > 1 and week_of(first[0], account) == week_of(last[0], account)
+        found.append({'account': account, **{
+            key: last[i] - first[i] if same and first[i] is not None and last[i] is not None and last[i] >= first[i]
+            else None for key, i in (('fable_points', 1), ('all_points', 2))}})
+    return found
 
 
 def points(entries, key):
@@ -3280,10 +3578,19 @@ def points(entries, key):
     return sum(known) if known else None
 
 
-def pct_total(parts):
-    """fable_pct and all_pct, each the summed known values of the parts, and pct_unknown, how many parts lack either."""
-    return {**{limit: points(parts, limit) for limit in LIMITS},
-            'pct_unknown': sum(1 for p in parts if any(p[limit] is None for limit in LIMITS))}
+def pct_total(parts, usage):
+    """fable_pct and all_pct, each the summed known values of the parts within one account, their pct_by_account, and
+    pct_unknown, how many parts lack either other than by spanning two accounts or on an account with a week of the
+    totals.usage rows usage with no Fable limit."""
+    no_fable = {row['account'] for row in usage if not row['fable_limit']}
+
+    def unknown(p):
+        if not p['pct_by_account']:
+            return any(p[limit] is None for limit in LIMITS)
+        return any(e['all_pct'] is None or e['fable_pct'] is None and e['account'] not in no_fable
+                   for e in p['pct_by_account'])
+
+    return {**merge_by(parts, LIMITS, 'pct_by_account', points), 'pct_unknown': sum(1 for p in parts if unknown(p))}
 
 
 def path_counts(records):
@@ -3302,29 +3609,33 @@ def windows_cost(entries):
 
 
 def usage_readings(paths, now):
-    """(timestamp, fable, all) of each USAGE_TOOL reading in the transcripts paths at or before now, once per tool use
-    id, sorted by timestamp, the first kept among readings with the same timestamp."""
+    """(timestamp, fable, all, account, plan, reset) of each USAGE_TOOL reading in the transcripts paths at or before
+    now, fable None without a Fable window and account its row's account key, once per tool use id, sorted by
+    timestamp, the first kept among readings with the same timestamp."""
     end, seen, by_time = stamp(now), set(), {}
     for path in paths:
-        for row in file_usage(path)['rows']:
+        for row, org in zip(file_usage(path)['rows'], row_orgs(path)):
             timestamp = row['timestamp']
             if row['type'] != 'user' or not isinstance(timestamp, str) or not in_window(timestamp, None, end):
                 continue
             for result in row.get('results', []):
                 if 'reading' in result and result['tool_use_id'] not in seen:
                     seen.add(result['tool_use_id'])
-                    by_time.setdefault(timestamp, (timestamp, result['reading']['fable'], result['reading']['all']))
+                    found = result['reading']
+                    by_time.setdefault(timestamp, (timestamp, found['fable'], found['all'], account_key(org),
+                                                   found['plan'], found['reset']))
     return [by_time[t] for t in sorted(by_time)]
 
 
 def account_spend(paths, now):
-    """(timestamp, fable_dollars, other_dollars) of each message in the transcripts paths, whatever unit owns it, once
-    per message id at its row with the most output tokens, when that row is at or before now; a row with no id counts
-    alone. Its own iterations are priced under its model and its advisor iterations under theirs, Fable spend being a
-    model's starting claude-fable; an unpriced model adds 0. Sorted by timestamp."""
+    """(timestamp, fable_dollars, other_dollars, account) of each message in the transcripts paths, whatever unit owns
+    it, account its row's account key, once per message id at its row with the most output tokens, when that row is at
+    or before now; a row with no id counts alone. Its own iterations are priced under its model and its advisor
+    iterations under theirs, Fable spend being a model's starting claude-fable; an unpriced model adds 0. Sorted by
+    timestamp."""
     best = {}  # a message id, or a row's (path, index) when it has none -> (output, timestamp, priced usages)
     for path in paths:
-        for n, row in enumerate(file_usage(path)['rows']):
+        for n, (row, org) in enumerate(zip(file_usage(path)['rows'], row_orgs(path))):
             if row['type'] != 'assistant':
                 continue
             msg = row['message']
@@ -3334,9 +3645,9 @@ def account_spend(paths, now):
             if key not in best or output > best[key][0]:
                 model = field(msg, 'model', str, '')
                 priced = [(i, model) for i in own] + advisor
-                best[key] = (output, row['timestamp'], priced)
+                best[key] = (output, row['timestamp'], priced, account_key(org))
     end, spend = stamp(now), []
-    for _, timestamp, priced in best.values():
+    for _, timestamp, priced, account in best.values():
         if isinstance(timestamp, str) and in_window(timestamp, None, end):
             fable = other = 0.0
             for i, model in priced:
@@ -3345,7 +3656,7 @@ def account_spend(paths, now):
                     fable += dollars
                 else:
                     other += dollars
-            spend.append((timestamp, fable, other))
+            spend.append((timestamp, fable, other, account))
     return sorted(spend, key=lambda s: s[0])
 
 
@@ -3379,67 +3690,106 @@ def usage_fit(chunks):
     return (1 / a, 1 / b) if a > 0 and b > 0 else None
 
 
-def usage_rates(readings, spend):
-    """The totals.usage rows, oldest week first, one per week from Sunday 07:00 UTC holding a reading or a spend: the
-    pairs of consecutive readings in one week where neither percentage fell, each costing the spend in (t0, t1], and
-    from them the week's Fable rate and its all-models fit, a week without its own usable rate for a limit borrowing
-    the nearest week's, the earlier on a tie."""
+def account_rates(account, readings, spend):
+    """Account week start -> its totals.usage row, for each week of the account with key account holding one of its
+    readings or spends, with fable_limit, whether the week has a Fable limit. A row stands on the
+    pairs of its consecutive readings in one week where neither percentage fell, each costing its spend in (t0, t1],
+    and from them the week's Fable rate, from the pairs both of whose readings have a Fable window, and its all-models
+    fit. A week's plan and Fable limit are those of its latest reading before the week's end, else its first; a week
+    whose reading has no Fable window has no Fable rate and fits one all-models rate to all its spend. A week without
+    its own usable rate for a limit borrows the nearest week's in its run of consecutive weeks on one plan, the
+    earlier on a tie."""
     counts = {}
     for r in readings:
-        week = week_of(r[0])
+        week = week_of(r[0], account)
         counts[week] = counts.get(week, 0) + 1
     for s in spend:
-        counts.setdefault(week_of(s[0]), 0)
+        counts.setdefault(week_of(s[0], account), 0)
     counts.pop(None, None)
     times = [s[0] for s in spend]
-    pairs = {}
-    for (t0, f0, a0), (t1, f1, a1) in zip(readings, readings[1:]):
-        week = week_of(t0)
-        if week is None or week != week_of(t1) or f1 < f0 or a1 < a0:
+    pairs, fable_pairs = {}, {}
+    for (t0, f0, a0, *_), (t1, f1, a1, *_) in zip(readings, readings[1:]):
+        week = week_of(t0, account)
+        with_fable = f0 is not None and f1 is not None
+        if week is None or week != week_of(t1, account) or with_fable and f1 < f0 or a1 < a0:
             continue
         inside = spend[bisect.bisect_right(times, t0):bisect.bisect_right(times, t1)]
-        pairs.setdefault(week, []).append({'fable': f1 - f0, 'all': a1 - a0, 'fable_cost': sum(s[1] for s in inside),
-                                           'other_cost': sum(s[2] for s in inside)})
+        pair = {'fable': f1 - f0 if with_fable else 0, 'all': a1 - a0, 'fable_cost': sum(s[1] for s in inside),
+                'other_cost': sum(s[2] for s in inside)}
+        pairs.setdefault(week, []).append(pair)
+        if with_fable:
+            fable_pairs.setdefault(week, []).append(pair)
     def fit_error(chunks, predict, key):
         """The mean absolute difference between each chunk's points under key and predict(chunk)."""
         return statistics.mean(abs(predict(c) - c[key]) for c in chunks) if chunks else None
 
-    rows = {}
+    rows, limited = {}, {}
     for week in sorted(counts):
-        week_pairs = pairs.get(week, [])
-        fable_points = sum(p['fable'] for p in week_pairs)
+        end = stamp(week + WEEK)
+        last = latest_at(readings, lambda t: t < end)
+        limited[week] = last is None or last[1] is not None
+        week_pairs, week_fable = pairs.get(week, []), fable_pairs.get(week, [])
+        fable_points = sum(p['fable'] for p in week_fable)
+        fable_spent = sum((p['fable_cost'] for p in week_fable), 0.0)
         all_points = sum(p['all'] for p in week_pairs)
         fable_cost = sum((p['fable_cost'] for p in week_pairs), 0.0)
         other_cost = sum((p['other_cost'] for p in week_pairs), 0.0)
-        rate = fable_cost / fable_points if fable_points >= MIN_POINTS and fable_cost > 0 else None
-        fable_chunks = usage_chunks(week_pairs, 'fable')
+        usable = fable_points >= MIN_POINTS and fable_spent > 0 and limited[week]
+        rate = fable_spent / fable_points if usable else None
+        fable_chunks = usage_chunks(week_fable, 'fable')
         all_chunks = usage_chunks(week_pairs, 'all')
-        fit = usage_fit(all_chunks)
-        fable_rate, other_rate = fit or (None, None)
-        fable = {'points': fable_points, 'cost': fable_cost, 'rate': rate, 'chunks': len(fable_chunks),
+        if limited[week]:
+            fable_rate, other_rate = usage_fit(all_chunks) or (None, None)
+        else:
+            total = fable_cost + other_cost
+            fable_rate = other_rate = total / all_points if all_points >= MIN_POINTS and total > 0 else None
+        fable = {'points': fable_points, 'cost': fable_spent, 'rate': rate, 'chunks': len(fable_chunks),
                  'error': None if rate is None else fit_error(fable_chunks, lambda c: c['fable_cost'] / rate, 'fable'),
                  'borrowed_from': None}
         all_ = {'points': all_points, 'fable_cost': fable_cost, 'other_cost': other_cost,
                 'fable_rate': fable_rate, 'other_rate': other_rate, 'chunks': len(all_chunks),
-                'error': None if fit is None else fit_error(
+                'error': None if other_rate is None else fit_error(
                     all_chunks, lambda c: c['fable_cost'] / fable_rate + c['other_cost'] / other_rate, 'all'),
                 'borrowed_from': None}
-        rows[week] = {'week': week.date().isoformat(), 'readings': counts[week], 'pairs': len(week_pairs),
+        rows[week] = {'week': week.date().isoformat(), 'account': account, 'start': stamp(week),
+                      'plan': None if last is None else last[4], 'fable_limit': limited[week], 'readings': counts[week], 'pairs': len(week_pairs),
                       'fable': fable, 'all': all_}
+    stretch, n, plan = {}, 0, object()  # week -> the number of its run of consecutive weeks on one plan
+    for week in sorted(rows):
+        if rows[week]['plan'] != plan:
+            n, plan = n + 1, rows[week]['plan']
+        stretch[week] = n
     for limit, names in (('fable', ('rate',)), ('all', ('fable_rate', 'other_rate'))):
         own = [week for week, row in rows.items() if row[limit][names[0]] is not None]
         for week, row in rows.items():
-            if week in own or not own:
+            same = [w for w in own if stretch[w] == stretch[week]]
+            if week in own or not same or limit == 'fable' and not limited[week]:
                 continue
-            source = min(own, key=lambda w: (abs(w - week), w))
+            source = min(same, key=lambda w: (abs(w - week), w))
             row[limit].update({name: rows[source][limit][name] for name in names}, chunks=None, error=None,
                               borrowed_from=source.date().isoformat())
-    return list(rows.values())
+    return rows
+
+
+def usage_rates(readings, spend):
+    """The totals.usage rows, account_rates of each account over its own readings and spend, both in time order,
+    ordered by week start, then by account in order of its first reading or spend."""
+    groups = {}  # account key -> (its readings, its spend)
+    for i, items in enumerate((readings, spend)):
+        for item in items:
+            groups.setdefault(item[3], ([], []))[i].append(item)
+    order = sorted(groups, key=lambda account: min(own[0][0] for own in groups[account] if own))
+    rows = []
+    for n, account in enumerate(order):
+        rows += [(week, n, row) for week, row in account_rates(account, *groups[account]).items()]
+    return [row for _, _, row in sorted(rows, key=lambda item: item[:2])]
 
 
 def rates_of(rows):
-    """Week ISO date -> (fable_rate, all_fable_rate, all_other_rate) of the totals.usage rows, each a float or None."""
-    return {row['week']: (row['fable']['rate'], row['all']['fable_rate'], row['all']['other_rate']) for row in rows}
+    """(account key, week ISO date) -> (fable_rate, all_fable_rate, all_other_rate) of the totals.usage rows, each a
+    float or None."""
+    return {(row['account'], row['week']): (row['fable']['rate'], row['all']['fable_rate'], row['all']['other_rate'])
+            for row in rows}
 
 
 def median_or_none(values):
@@ -3448,8 +3798,8 @@ def median_or_none(values):
     return statistics.median(known) if known else None
 
 
-def week_rows(runs, entries):
-    """One row per week, from Sunday 07:00 UTC, of the runs with a date."""
+def week_rows(runs, entries, usage):
+    """One row per week, from Sunday 07:00 UTC, of the runs with a date; usage is the totals.usage rows."""
     weeks = {}
     for r, entry in zip(runs, entries):
         if r['_time'] is not None:
@@ -3460,12 +3810,11 @@ def week_rows(runs, entries):
         rows.append({'week': week.date().isoformat(), 'runs': path_counts([r for r, _ in group]),
                      'tasks': tot['tasks'],
                      'findings': {k: tot[k] for k in FINDINGS}, 'fix_rounds': tot['fix_rounds'], 'stops': tot['stops'],
-                     'fable_points': points([entry for _, entry in group], 'fable_points'),
-                     'all_points': points([entry for _, entry in group], 'all_points'),
+                     **points_sums([entry for _, entry in group]),
                      'cost': windows_cost([entry for _, entry in group]),
                      'minutes_per_run': median_or_none(entry['minutes'] for _, entry in group),
                      'later_fixes': sum(len(entry['later_fixes']) for _, entry in group),
-                     **pct_total([entry for _, entry in group])})
+                     **pct_total([entry for _, entry in group], usage)})
     return rows
 
 
@@ -3562,16 +3911,32 @@ def model_totals(runs, entries):
     return {'agents': agents, 'main': main}
 
 
-def report_data(projects_root, records, runs, spans, pins, now, since):
+def every_transcript(projects_root):
+    """Every main transcript under projects_root, each followed by its subagent transcripts."""
+    return [q for p in main_transcripts(projects_root) for q in [p, *subagent_transcripts(p)]]
+
+
+def report_data(projects_root, records, runs, spans, pins, now, since, labels_path):
     """The report's facts and totals, as the dict --json prints; records is the whole run log and spans its
     run_spans. Each transcript row belongs to one unit, the run whose window ends first among those holding it, else
     its transcript's session, and each total is a sum over the units. The models with no price are known once the
-    units are read, so their warnings join the health warnings last. It sets RATES first, from the account-wide
-    calibration of every transcript, whatever since says."""
-    global RATES
-    paths = [q for p in main_transcripts(projects_root) for q in [p, *subagent_transcripts(p)]]
-    usage = usage_rates(usage_readings(paths, now), account_spend(paths, now))
+    units are read, so their warnings join the health warnings last, after the account label ones. It sets GRIDS,
+    then RATES and NO_FABLE, first, from the account-wide calibration of every transcript, whatever since says, and lists every
+    transcript's accounts with their labels from the file at labels_path."""
+    global GRIDS, RATES, NO_FABLE
+    paths = every_transcript(projects_root)
+    readings = usage_readings(paths, now)
+    GRIDS = {}
+    for timestamp, _, _, account, _, reset in readings:
+        r = parse_time(reset)
+        if r is not None:
+            # A reading's resetsAt jitters by under a second around the same reset: the nearest minute is the reset.
+            times, resets = GRIDS.setdefault(account, ([], []))
+            times.append(timestamp)
+            resets.append((r + datetime.timedelta(seconds=30)).replace(second=0, microsecond=0))
+    usage = usage_rates(readings, account_spend(paths, now))
     RATES = rates_of(usage)
+    NO_FABLE = {(row['account'], row['week']) for row in usage if not row['fable_limit']}
     warns, info, per_run, per_session = run_warnings(projects_root, runs, now, records, pins, spans)
     # Oldest first, a record with no time last; sorted keeps log order among equals.
     order = sorted(range(len(runs)), key=lambda i: (runs[i]['_time'] is None, runs[i]['_time'] or now))
@@ -3627,6 +3992,7 @@ def report_data(projects_root, records, runs, spans, pins, now, since):
                 if keep(timestamp) and held(path, (timestamp, 'typed', skill))]
 
     run_events = {i: unit_events(spans[i], i) for i in (index_of[id(r)] for r in runs) if i in spans}
+    original = account_key(original_org(projects_root))
     # The runs are read first, so a message a run shares with a session counts in the run.
     seen = Transcripts(None, None)
     entries = []
@@ -3635,7 +4001,7 @@ def report_data(projects_root, records, runs, spans, pins, now, since):
         path = spans[i][0] if i in spans else None
         run_typed = [t for p, _ in chain_paths(path) for t in unit_typed(p, i)] if path else []
         entries.append(run_entry(r, spans.get(i), own_warns, own_info, pins, seen, lambda p: owned_by(p, i),
-                                 run_events.get(i, []), run_typed, git_evidence))
+                                 run_events.get(i, []), run_typed, git_evidence, original))
     # A session holds the records whose span transcript is it or has it earlier in its handoff chain, newest first.
     holds = {}
     for i in sorted(spans, key=lambda i: (records[i]['_time'] is not None, records[i]['_time'] or now, i),
@@ -3645,8 +4011,8 @@ def report_data(projects_root, records, runs, spans, pins, now, since):
     named = [r['spec'] for r in records if r['spec'] is not None]
 
     def session_goal(path):
-        """The transcript's last goal line, else its brief's when a start_session call started it, else the goal of
-        the newest record it holds."""
+        """The transcript's last goal line, else its brief's when a start_session call or a ledger handoff started it,
+        else the goal of the newest record it holds."""
         goals = ([value for _, kind, value in transcript_events(path)[0] if kind == 'goal']
                  or (goal_lines(first_user_text(path)) if path in starter_map(projects_root) else []))
         return goals[-1] if goals else holds[path][0]['goal'] if path in holds else None
@@ -3685,7 +4051,8 @@ def report_data(projects_root, records, runs, spans, pins, now, since):
                                       if k == 'command' and held(path, (t, k, v))],
                          'skills': skill_entries(rest, main_events, None),
                          'typed': unit_typed(path, None),
-                         'models': tr_session.models, 'phases': tr_session.phase_list(), 'efforts': tr_session.efforts,
+                         'models': tr_session.models, 'accounts': list(tr_session.accounts),
+                         'phases': tr_session.phase_list(), 'efforts': tr_session.efforts,
                          'advisor': unit_advisor(tr_session), 'notes': unit_notes(tr_session),
                          **unit_pct(tr_session.models, tr_session.advisor_pct),
                          'refusals': refusal_counts(rest),
@@ -3697,7 +4064,9 @@ def report_data(projects_root, records, runs, spans, pins, now, since):
                          'started_by': None if starter is None else {'key': unit_key(starter[0]), 'how': starter[1]},
                          'goal': session_goal(path), 'spec': session_spec(path)})
     units = entries + sessions
-    warns = warns + unpriced_warnings(seen.unpriced)
+    labels, readable = read_labels(labels_path)
+    accounts = account_facts(paths, now, labels)
+    warns = warns + account_warnings(accounts, labels, readable) + unpriced_warnings(seen.unpriced)
     advisor = advisor_facts(sum_advisor(u['advisor'] for u in units if u['advisor'] is not None),
                             {k: sum(u['notes'][k] for u in units if u['notes'] is not None)
                              for k in ('notes', 'changed', 'missing')}, runs)
@@ -3709,10 +4078,11 @@ def report_data(projects_root, records, runs, spans, pins, now, since):
         'categories': category_list(),
         'stage_table': RECOMMENDED,
         'changes': [{'date': date, 'title': title, 'ref': ref} for date, title, ref in CHANGES],
+        'accounts': accounts,
         'runs': entries,
         'sessions': sessions,
-        'totals': {'scoreboard': scoreboard(runs, entries, sessions, advisor),
-                   'weeks': week_rows(runs, entries), 'context': context_rows(runs, entries, sessions),
+        'totals': {'scoreboard': scoreboard(runs, entries, sessions, advisor, usage),
+                   'weeks': week_rows(runs, entries, usage), 'context': context_rows(runs, entries, sessions),
                    'run_time': run_time(runs, entries),
                    'skills': skill_totals(units),
                    'models': model_totals(runs, entries), 'advisor': advisor, 'offers': offer_totals(runs),
@@ -3883,11 +4253,12 @@ def render_html(data):
     totals, board = data['totals'], data['totals']['scoreboard']
     runs = data['runs']
     records = [run['record'] for run in runs]
-    window = pct_total(runs)
+    window = pct_total(runs, totals['usage'])
+    total_points = points_sums(runs)
     header = (f"<p>Generated {cell(data['generated'])}. Window {cell(data['since'])} to {cell(data['now'])}. "
               f"Runs: {cell(pairs(path_counts(records)))}. "
-              f"Points: Fable {cell(points(runs, 'fable_points'))}, "
-              f"all models {cell(points(runs, 'all_points'))}. "
+              f"Points: Fable {cell(total_points['fable_points'])}, "
+              f"all models {cell(total_points['all_points'])}. "
               f"Estimated {cell(usd(windows_cost(runs)))}. "
               f"Estimated Fable {cell(estimate(window['fable_pct'], window['pct_unknown']))}, "
               f"all models {cell(estimate(window['all_pct'], window['pct_unknown']))}. "
@@ -3913,19 +4284,24 @@ def render_html(data):
     rules += [('offer ' + skill, counts['offered'], None, pairs(counts)) + rest
               for skill, counts in totals['offers'].items()]
 
-    usage = {u['week']: u for u in totals['usage']}
+    labels = {a['key']: a['label'] for a in data['accounts']}
 
-    def borrowed(week, limit):
-        return '*' if week in usage and usage[week][limit]['borrowed_from'] else ''
+    def borrowed(w, limit):
+        """'*' when a totals.usage row of an account of the week row w, one its estimates or its points name, whose
+        account week overlaps w's Sunday week borrowed its rate for limit, else ''."""
+        accounts = {e['account'] for e in w['pct_by_account'] + w['points_by_account']}
+        sunday = parse_time(w['week']) + datetime.timedelta(hours=7)
+        return '*' if any(u['account'] in accounts and u[limit]['borrowed_from']
+                          and abs(parse_time(u['start']) - sunday) < WEEK for u in totals['usage']) else ''
 
     weeks = [(w['week'], pairs(w['runs']), w['tasks'], pairs(w['findings']), w['fix_rounds'], w['stops'],
               w['fable_points'], w['all_points'], usd(w['cost']),
-              estimate(w['fable_pct'], w['pct_unknown'], borrowed(w['week'], 'fable')),
-              estimate(w['all_pct'], w['pct_unknown'], borrowed(w['week'], 'all')),
+              estimate(w['fable_pct'], w['pct_unknown'], borrowed(w, 'fable')),
+              estimate(w['all_pct'], w['pct_unknown'], borrowed(w, 'all')),
               whole(w['minutes_per_run']), w['later_fixes'])
              for w in totals['weeks']]
-    calibration = [(u['week'], u['readings'], u['pairs'], u['fable']['points'], usd(u['fable']['rate']),
-                    pct(u['fable']['error']), u['all']['points'], usd(u['all']['fable_rate']),
+    calibration = [(u['week'], labels.get(u['account']), u['start'], u['readings'], u['pairs'], u['fable']['points'],
+                    usd(u['fable']['rate']), pct(u['fable']['error']), u['all']['points'], usd(u['all']['fable_rate']),
                     usd(u['all']['other_rate']), pct(u['all']['error']), u['fable']['borrowed_from'],
                     u['all']['borrowed_from']) for u in totals['usage']]
     ctx = totals['context']
@@ -3961,8 +4337,8 @@ def render_html(data):
             table(('week', 'runs', 'tasks', 'findings', 'fix rounds', 'stops', 'Fable points', 'all points',
                    'estimated dollars', 'est. Fable %', 'est. all %', 'minutes per run', 'later fix commits'), weeks),
             '<p>Usage estimates</p>',
-            table(('week', 'readings', 'pairs', 'Fable points', 'Fable rate', 'Fable error', 'all points',
-                   'all Fable rate', 'all other rate', 'all error', 'Fable borrowed from', 'all borrowed from'),
+            table(('week', 'account', 'start', 'readings', 'pairs', 'Fable points', 'Fable rate', 'Fable error',
+                   'all points', 'all Fable rate', 'all other rate', 'all error', 'Fable borrowed from', 'all borrowed from'),
                   calibration),
             table(('Full runs', 'runs', 'with a run time', 'median minutes'),
                   [(name.replace('_', ' '), t['runs'], t['timed'], whole(t['median_minutes']))
@@ -4011,6 +4387,7 @@ def main():
     ap.add_argument('--projects', default=os.path.expanduser('~/.claude/projects'))
     ap.add_argument('--log', default=os.path.expanduser('~/.claude/workflow-log.jsonl'))
     ap.add_argument('--backfill', default=os.path.expanduser('~/.claude/workflow-log-backfill.jsonl'))
+    ap.add_argument('--accounts', default=os.path.expanduser('~/.claude/workflow-accounts.json'))
     ap.add_argument('--now', help='ISO time to use as now (for tests)')
     ap.add_argument('--agents', default=os.path.expanduser('~/.claude/agents'))
     ap.add_argument('--export-stamp', default=os.path.expanduser('~/.claude/workflow-export.json'))
@@ -4054,16 +4431,23 @@ def main():
         print('\n'.join(f'{goal}\tlast {day or "unknown"}\t{n} sessions\t{m} records' for goal, day, n, m in goals)
               or 'Goals: none')
         return 0
+    # This must stay before any mode reads transcripts: every main transcript is parsed here first, at one stack depth
+    # in every mode, so a row nested near the recursion limit parses the same whichever mode filled the cache.
+    original_org(args.projects)
     pins = read_pins(args.agents)
     spans = run_spans(args.projects, records, now)
+    if args.health or args.brief:
+        labels, readable = read_labels(args.accounts)
+        label_warns = account_warnings(account_facts(every_transcript(args.projects), now, labels, since), labels,
+                                       readable)
     if args.health:
         tr = read_transcripts(args.projects, since, now, stats)
         warns, info, _, _ = run_warnings(args.projects, runs, now, records, pins, spans)
-        warns += unpriced_warnings(tr.unpriced)
+        warns += label_warns + unpriced_warnings(tr.unpriced)
         print('\n'.join((texts(warns) or ['Health: no problems']) + info))
         return 0
     if args.json or args.html:
-        data = report_data(args.projects, records, runs, spans, pins, now, since)
+        data = report_data(args.projects, records, runs, spans, pins, now, since, args.accounts)
         if args.json:
             try:
                 if args.changed_since is not None:
@@ -4078,8 +4462,8 @@ def main():
         print(f'Wrote {args.html}')
         return 0
     tr = read_transcripts(args.projects, since, now, stats)
-    print(brief_report(tr, runs, now, records, args.projects, pins, spans, args.export_stamp) if args.brief
-          else full_report(tr, runs, stats, since, now, args.projects))
+    print(brief_report(tr, runs, now, records, args.projects, pins, spans, args.export_stamp, label_warns)
+          if args.brief else full_report(tr, runs, stats, since, now, args.projects))
     return 0
 
 

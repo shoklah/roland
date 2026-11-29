@@ -74,14 +74,24 @@ def tool_use(tid, name, inp=None):
     return {'type': 'tool_use', 'id': tid, 'name': name, 'input': inp or {}}
 
 
-def reading(tid, fable, all_, ts, text=None):
-    """The two rows of one get_usage call, which costs nothing, and its result: fable and all_ percent used, or text
-    when given."""
-    text = text or json.dumps({'plan': {'status': 'ok', 'windows': [
-        {'label': 'Weekly · all models', 'percentUsed': all_, 'resetsAt': '2026-11-08T07:00:00.000Z'},
-        {'label': 'Weekly · Fable', 'percentUsed': fable, 'resetsAt': '2026-11-08T07:00:00.000Z'}]}})
+def reading(tid, fable, all_, ts, text=None, plan='Max', reset='2026-11-08T07:00:00.000Z'):
+    """The two rows of one get_usage call, which costs nothing, and its result: fable and all_ percent used on the
+    plan, both windows resetting at reset and no Fable window when fable is None, or text when given."""
+    windows = [{'label': 'Weekly · all models', 'percentUsed': all_, 'resetsAt': reset}]
+    if fable is not None:
+        windows.append({'label': 'Weekly · Fable', 'percentUsed': fable, 'resetsAt': reset})
+    text = text or json.dumps({'plan': {'status': 'ok', 'plan': plan, 'windows': windows}})
     return [asst(tid + '-call', [tool_use(tid, 'mcp__ccd_session_mgmt__get_usage')], u=usage(None, 0, 0), ts=ts),
             user([{'type': 'tool_result', 'tool_use_id': tid, 'content': text}], ts=ts)]
+
+
+ORG_A = '11111111-1111-4111-8111-111111111111'
+ORG_B = '22222222-2222-4222-8222-222222222222'
+
+
+def cred(org, ts='2026-11-05T09:59:00.000Z'):
+    """The attachment row a session writes at start and resume, naming its account's organisation."""
+    return {'type': 'attachment', 'timestamp': ts, 'attachment': {'type': 'credential_org', 'organizationUuid': org}}
 
 
 def hook_row(command, stdout, ts='2026-11-05T10:00:00.000Z'):
@@ -168,8 +178,8 @@ class Report(unittest.TestCase):
     def session(self, rows, project='-Users-me-Work-proj', sid='sess-1'):
         self.write_lines(os.path.join(self.projects, project, sid + '.jsonl'), rows)
 
-    def subagent(self, agent_type, rows, project='-Users-me-Work-proj', sid='sess-1', aid='a1', tid='t'):
-        d = os.path.join(self.projects, project, sid, 'subagents')
+    def subagent(self, agent_type, rows, project='-Users-me-Work-proj', sid='sess-1', aid='a1', tid='t', folder=''):
+        d = os.path.join(self.projects, project, sid, 'subagents', folder)
         self.write_lines(os.path.join(d, f'agent-{aid}.jsonl'), rows)
         with open(os.path.join(d, f'agent-{aid}.meta.json'), 'w') as f:
             json.dump({'agentType': agent_type, 'description': 'd', 'toolUseId': tid, 'spawnDepth': 1}, f)
@@ -207,10 +217,12 @@ class Report(unittest.TestCase):
         return repo, change
 
     def report_args(self, *args):
-        # No test reads the real ~/.claude/agents, export stamp, cache or backfill; a test's own option comes later and wins.
+        # No test reads the real ~/.claude/agents, export stamp, cache, backfill or account labels; a test's own
+        # option comes later and wins.
         return [PYTHON, '-I', SCRIPT, '--projects', self.projects, '--log', self.log, '--now', NOW,
                 '--agents', os.path.join(self.root, 'no agents'), '--export-stamp', os.path.join(self.root, 'no stamp'),
-                '--cache', os.path.join(self.root, 'cache'), '--backfill', self.backfill_path, *args]
+                '--cache', os.path.join(self.root, 'cache'), '--backfill', self.backfill_path,
+                '--accounts', os.path.join(self.root, 'accounts.json'), *args]
 
     def report_process(self, *args, env=CLEAN_ENV):
         return subprocess.run(self.report_args(*args), capture_output=True, text=True, env=env, timeout=60)
@@ -253,13 +265,25 @@ class Report(unittest.TestCase):
 
     def check_pct(self, parts, total):
         """Each limit's parts add up to total's, and at least one is null when total's is, as only the part a rateless
-        message lands in is nulled."""
+        message lands in is nulled, unless total spans two accounts; and so for each account of total's pct_by_account,
+        whose keys are the parts' in first-seen order."""
         for limit in ('fable_pct', 'all_pct'):
             values = [p[limit] for p in parts]
             if total[limit] is None:
-                self.assertTrue(not parts or None in values, limit)
+                self.assertTrue(not parts or None in values or len(total['pct_by_account']) > 1, limit)
             else:
                 self.assertAlmostEqual(sum(values), total[limit], delta=1e-9)
+        entries = [e for p in parts for e in p['pct_by_account']]
+        self.assertEqual([e['account'] for e in total['pct_by_account']],
+                         list(dict.fromkeys(e['account'] for e in entries)))
+        for entry in total['pct_by_account']:
+            mine = [e for e in entries if e['account'] == entry['account']]
+            for limit in ('fable_pct', 'all_pct'):
+                values = [e[limit] for e in mine]
+                if entry[limit] is None:
+                    self.assertIn(None, values, limit)
+                else:
+                    self.assertAlmostEqual(sum(values), entry[limit], delta=1e-9)
 
     def kinds(self, *args, data=None):
         """The kinds of the warnings in the JSON of args, or in data when a test already has it."""
@@ -270,6 +294,115 @@ class Report(unittest.TestCase):
         self.run_report('--html', page)
         with open(page, encoding='utf-8') as f:
             return f.read()
+
+    def by_account_file(self):
+        return {os.path.basename(s['file']): s['accounts'] for s in self.json()['sessions']}
+
+    def test_json_a_units_accounts_follow_its_credential_rows(self):
+        self.session([cred(ORG_A, '2026-11-05T09:00:00.000Z'), asst('m1', ts='2026-11-05T09:10:00.000Z'),
+                      cred(ORG_B, '2026-11-05T09:20:00.000Z'), asst('m2', ts='2026-11-05T09:30:00.000Z')])
+        self.assertEqual(self.json()['sessions'][0]['accounts'], [key(ORG_A), key(ORG_B)])
+
+    def test_rows_before_the_first_credential_row_take_its_account(self):
+        self.session([asst('m1', ts='2026-11-05T09:10:00.000Z'), cred(ORG_B, '2026-11-05T09:20:00.000Z'),
+                      asst('m2', ts='2026-11-05T09:30:00.000Z')])
+        self.assertEqual(self.json()['sessions'][0]['accounts'], [key(ORG_B)])
+
+    def test_a_transcript_without_credential_rows_is_the_original_account(self):
+        self.session([cred(ORG_A, '2026-11-01T09:00:00.000Z'), asst('o', ts='2026-11-01T09:10:00.000Z')], sid='old')
+        self.session([cred(ORG_B, '2026-11-03T09:00:00.000Z'), asst('n', ts='2026-11-03T09:10:00.000Z')], sid='new')
+        self.session([asst('m', ts='2026-11-05T09:10:00.000Z')])
+        self.assertEqual(self.by_account_file()['sess-1.jsonl'], [key(ORG_A)])
+
+    def test_a_subagent_without_credential_rows_takes_its_parents_account(self):
+        self.session([cred(ORG_A, '2026-11-01T09:00:00.000Z'), asst('o', ts='2026-11-01T09:10:00.000Z')], sid='old')
+        self.session([cred(ORG_B, '2026-11-05T09:00:00.000Z'), asst('m', ts='2026-11-05T09:10:00.000Z')])
+        self.subagent('implementer', [asst('s', ts='2026-11-05T09:20:00.000Z')])
+        self.assertEqual(self.by_account_file()['sess-1.jsonl'], [key(ORG_B)])
+
+    def test_a_forks_copied_credential_row_is_followed_in_file_order(self):
+        parent = [dict(cred(ORG_A, '2026-11-05T09:00:00.000Z'), sessionId='zzzz'),
+                  dict(asst('p', ts='2026-11-05T09:10:00.000Z'), sessionId='zzzz')]
+        self.session(parent + [cred(ORG_B, '2026-11-05T09:20:00.000Z'), asst('f', ts='2026-11-05T09:30:00.000Z')],
+                     sid='0000')
+        self.assertEqual(self.by_account_file()['0000.jsonl'], [key(ORG_A), key(ORG_B)])
+
+    def test_a_nested_subagent_without_credential_rows_takes_its_parents_account(self):
+        self.session([cred(ORG_A, '2026-11-01T09:00:00.000Z'), asst('o', ts='2026-11-01T09:10:00.000Z')], sid='old')
+        self.session([cred(ORG_B, '2026-11-05T09:00:00.000Z'), asst('m', ts='2026-11-05T09:10:00.000Z')])
+        # a workflow subagent one folder deeper, as subagent_transcripts finds it
+        self.subagent('implementer', [asst('s', ts='2026-11-05T09:20:00.000Z')], folder='workflow/run-1')
+        self.assertEqual(self.by_account_file()['sess-1.jsonl'], [key(ORG_B)])
+
+    def test_rows_with_no_known_account_count_under_a_null_account(self):
+        self.session([asst('m', ts='2026-11-05T09:10:00.000Z')])
+        self.assertEqual(self.by_account_file()['sess-1.jsonl'], [None])
+
+    def test_no_organisation_uuid_reaches_the_output(self):
+        self.session([cred(ORG_A), asst('m1')])
+        for mode in (('--json',), ('--health',), ('--brief',)):
+            self.assertNotIn(ORG_A, self.run_report(*mode))
+        self.assertNotIn(ORG_A, self.html())
+
+    def test_json_lists_each_account_with_its_label_plan_and_fable_limit(self):
+        with open(os.path.join(self.root, 'accounts.json'), 'w') as f:
+            json.dump({ORG_A: 'personal'}, f)
+        self.session([cred(ORG_A, '2026-11-02T09:00:00.000Z'), *reading('r1', 5, 5, '2026-11-02T10:00:00.000Z')],
+                     sid='a')
+        self.session([cred(ORG_B, '2026-11-03T09:00:00.000Z'),
+                      *reading('r2', None, 3, '2026-11-03T10:00:00.000Z', plan='Pro')], sid='b')
+        a, b = self.json()['accounts']
+        self.assertEqual({k: a[k] for k in ('key', 'label', 'plan', 'fable_limit')},
+                         {'key': key(ORG_A), 'label': 'personal', 'plan': 'Max', 'fable_limit': True})
+        self.assertEqual({k: b[k] for k in ('key', 'label', 'plan', 'fable_limit')},
+                         {'key': key(ORG_B), 'label': 'Pro', 'plan': 'Pro', 'fable_limit': False})
+        self.assertEqual((a['first'], b['last']), ('2026-11-02T09:00:00.000Z', '2026-11-03T10:00:00.000Z'))
+
+    def test_unlabeled_accounts_sharing_a_plan_are_numbered_and_warned(self):
+        for sid, org, day in (('a', ORG_A, '02'), ('b', ORG_B, '03')):
+            self.session([cred(org, f'2026-11-{day}T09:00:00.000Z'),
+                          *reading(sid, None, 1, f'2026-11-{day}T10:00:00.000Z', plan='Pro')], sid=sid)
+        data = self.json()
+        self.assertEqual([a['label'] for a in data['accounts']], ['Pro', 'Pro 2'])
+        out = self.run_report('--health')
+        self.assertEqual(sum('account_unlabeled' in w['kind'] for w in data['totals']['health']['warnings']), 2)
+        self.assertIn('"Pro 2"', out)
+        self.assertNotIn(ORG_B, out)
+
+    def test_an_unreadable_labels_file_is_warned_and_ignored(self):
+        with open(os.path.join(self.root, 'accounts.json'), 'w') as f:
+            f.write('[1, 2]')
+        self.session([cred(ORG_A), *reading('r1', 1, 1, '2026-11-05T10:00:00.000Z')])
+        data = self.json()
+        self.assertEqual(data['accounts'][0]['label'], 'Max')
+        self.assertIn('account_labels_unreadable', [w['kind'] for w in data['totals']['health']['warnings']])
+
+    def test_a_bad_or_unseen_label_entry_lists_no_account(self):
+        with open(os.path.join(self.root, 'accounts.json'), 'w') as f:
+            json.dump({ORG_A: 7, ORG_B: 'client A'}, f)
+        self.session([cred(ORG_A), *reading('r1', 1, 1, '2026-11-05T10:00:00.000Z')])
+        self.assertEqual([(a['key'], a['label']) for a in self.json()['accounts']], [(key(ORG_A), 'Max')])
+
+    def test_the_null_account_is_listed_but_never_warned_unlabeled(self):
+        self.session([asst('m', ts='2026-11-05T09:10:00.000Z')])
+        data = self.json()
+        self.assertEqual([(a['key'], a['label'], a['plan'], a['fable_limit']) for a in data['accounts']],
+                         [(None, 'Account', None, None)])
+        self.assertNotIn('account_unlabeled', [w['kind'] for w in data['totals']['health']['warnings']])
+
+    def test_account_warnings_follow_since_but_the_accounts_list_reads_everything(self):
+        self.session([cred(ORG_A, '2026-10-20T09:00:00.000Z'),
+                      *reading('r1', 1, 1, '2026-10-20T10:00:00.000Z', plan='Pro')])
+        self.assertEqual([a['label'] for a in self.json()['accounts']], ['Pro'])
+        for mode in ('--health', '--brief'):
+            self.assertNotIn('"Pro"', self.run_report(mode))
+        self.assertIn('"Pro"', self.run_report('--health', '--since', '2026-10-01'))
+
+    def test_a_result_with_no_all_models_window_is_no_reading(self):
+        text = json.dumps({'plan': {'status': 'ok', 'plan': 'Pro', 'windows': [
+            {'label': '5-hour limit', 'percentUsed': 3, 'resetsAt': '2026-11-05T15:00:00.000Z'}]}})
+        self.session([cred(ORG_A), *reading('r1', 0, 0, '2026-11-05T10:00:00.000Z', text=text)])
+        self.assertEqual(self.json()['accounts'][0]['plan'], None)
 
     def test_advisor_calls_counted_once_per_message_with_fable_cost(self):
         # the same message id appears on two rows
@@ -813,8 +946,8 @@ class Report(unittest.TestCase):
     def test_json_has_its_version_and_top_level_keys(self):
         data = self.json()
         self.assertEqual(data['version'], 1)
-        self.assertEqual(sorted(data), ['categories', 'changes', 'generated', 'now', 'runs', 'sessions', 'since',
-                                        'stage_table', 'totals', 'version'])
+        self.assertEqual(sorted(data), ['accounts', 'categories', 'changes', 'generated', 'now', 'runs', 'sessions',
+                                        'since', 'stage_table', 'totals', 'version'])
         self.assertEqual(sorted(data['totals']),
                          ['advisor', 'context', 'health', 'models', 'offers', 'run_time', 'scoreboard', 'skills',
                           'usage', 'weeks'])
@@ -1015,17 +1148,17 @@ class Report(unittest.TestCase):
         projects = {os.path.basename(s['file']): s['project'] for s in self.json()['sessions']}
         self.assertEqual(projects, {'sess-1.jsonl': '/home/dev/demo', 'sess-2.jsonl': None})
 
-    def calibrate(self):
-        """Session calib on 2026-11-02: Fable rate 4.0, all-models Fable rate 8.0 and other rate 2.0, each fitting
-        with error 0.0."""
-        self.session([*reading('r0', 0, 0, '2026-11-02T10:00:00.000Z'),
+    def calibrate(self, org=ORG_A, sid='calib'):
+        """Session sid on 2026-11-02, on the account of org: Fable rate 4.0, all-models Fable rate 8.0 and other rate
+        2.0, each fitting with error 0.0."""
+        self.session([cred(org, '2026-11-02T09:00:00.000Z'), *reading('r0', 0, 0, '2026-11-02T10:00:00.000Z'),
                       asst('f1', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T10:30:00.000Z'),
                       *reading('r1', 10, 5, '2026-11-02T11:00:00.000Z'),
                       asst('o1', u=usage(None, 2_500_000, 0), ts='2026-11-02T11:30:00.000Z'),
                       *reading('r2', 10, 10, '2026-11-02T12:00:00.000Z'),
                       asst('f2', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T12:20:00.000Z'),
                       asst('o2', u=usage(None, 2_500_000, 0), ts='2026-11-02T12:30:00.000Z'),
-                      *reading('r3', 20, 20, '2026-11-02T13:00:00.000Z')], project='proj', sid='calib')
+                      *reading('r3', 20, 20, '2026-11-02T13:00:00.000Z')], project='proj', sid=sid)
 
     def test_json_units_estimate_their_share_of_each_limit(self):
         self.calibrate()  # rates for week 2026-11-01: Fable 4.0, all-models 8.0 (Fable) and 2.0 (other)
@@ -1037,6 +1170,32 @@ class Report(unittest.TestCase):
                           (opus['fable_pct'], 0.0), (opus['all_pct'], 2.0),     # $4 / 2
                           (s['fable_pct'], 2.0), (s['all_pct'], 3.0)):
             self.assertAlmostEqual(got, want)
+
+    def test_json_a_single_account_units_by_account_list_matches_its_sums(self):
+        self.calibrate()
+        self.session([cred(ORG_A), asst('f', model='claude-fable-5-2', u=usage(None, 1_000_000, 0),
+                                        ts='2026-11-05T10:00:00.000Z'),
+                      asst('o', u=usage(None, 1_000_000, 0), ts='2026-11-05T10:01:00.000Z')])
+        s = next(s for s in self.json()['sessions'] if s['file'].endswith('sess-1.jsonl'))
+        [entry] = s['pct_by_account']
+        self.assertEqual(entry['account'], key(ORG_A))
+        self.assertAlmostEqual(entry['fable_pct'], 2.0)
+        self.assertAlmostEqual(entry['all_pct'], 3.0)
+        self.assertEqual(len(s['models']['claude-opus-5-5']['pct_by_account']), 1)
+        self.assertEqual(s['advisor']['pct_by_account'], [])
+
+    def test_a_unit_spanning_two_accounts_has_null_sums_and_both_entries(self):
+        self.calibrate()
+        self.calibrate(org=ORG_B, sid='calib-b')
+        self.session([cred(ORG_A, '2026-11-05T09:00:00.000Z'), asst('a', u=usage(None, 1_000_000, 0),
+                                                                      ts='2026-11-05T09:10:00.000Z'),
+                      cred(ORG_B, '2026-11-05T09:20:00.000Z'), asst('b', u=usage(None, 1_000_000, 0),
+                                                                      ts='2026-11-05T09:30:00.000Z')])
+        s = next(s for s in self.json()['sessions'] if s['file'].endswith('sess-1.jsonl'))
+        self.assertEqual((s['fable_pct'], s['all_pct']), (None, None))
+        self.assertEqual([e['account'] for e in s['pct_by_account']], [key(ORG_A), key(ORG_B)])
+        self.assertEqual((s['models']['claude-opus-5-5']['fable_pct'], s['models']['claude-opus-5-5']['all_pct']),
+                         (None, None))
 
     def test_an_unpriced_model_is_null_where_rates_exist(self):
         self.calibrate()
@@ -1159,6 +1318,84 @@ class Report(unittest.TestCase):
         week = next(w for w in data['totals']['usage'] if w['week'] == '2026-11-08')
         self.assertEqual((week['all']['borrowed_from'], week['all']['chunks'], week['all']['error']),
                          ('2026-11-01', None, None))
+
+    def test_json_usage_rows_are_fitted_per_account(self):
+        self.calibrate()
+        self.session([cred(ORG_B, '2026-11-03T09:00:00.000Z'), *reading('b0', 0, 0, '2026-11-03T10:00:00.000Z'),
+                      asst('bo', u=usage(None, 25_000_000, 0), ts='2026-11-03T10:30:00.000Z'),  # $100 Opus
+                      *reading('b1', 0, 10, '2026-11-03T11:00:00.000Z')], sid='b')
+        rows = {r['account']: r for r in self.json()['totals']['usage']}
+        self.assertAlmostEqual(rows[key(ORG_A)]['all']['other_rate'], 2.0)
+        self.assertEqual((rows[key(ORG_B)]['pairs'], rows[key(ORG_B)]['all']['other_cost']), (1, 100.0))
+
+    def test_a_rate_is_never_borrowed_from_another_account(self):
+        self.calibrate()
+        self.session([cred(ORG_B, '2026-10-27T09:00:00.000Z'), asst('x', ts='2026-10-27T10:00:00.000Z')], sid='b')
+        b = next(r for r in self.json()['totals']['usage'] if r['account'] == key(ORG_B))
+        self.assertEqual((b['all']['other_rate'], b['all']['borrowed_from']), (None, None))
+
+    def test_an_account_without_a_fable_window_fits_one_rate(self):
+        tue = '2026-11-10T21:00:00.000Z'
+        self.session([cred(ORG_B, '2026-11-04T09:00:00.000Z'),
+                      *reading('p0', None, 0, '2026-11-04T10:00:00.000Z', plan='Pro', reset=tue),
+                      asst('o', u=usage(None, 2_500_000, 0), ts='2026-11-04T10:30:00.000Z'),            # $10
+                      *reading('p1', None, 5, '2026-11-04T11:00:00.000Z', plan='Pro', reset=tue)])
+        [row] = self.json()['totals']['usage']
+        self.assertEqual((row['fable']['rate'], row['plan'], row['start']), (None, 'Pro', '2026-11-03T21:00:00.000Z'))
+        self.assertAlmostEqual(row['all']['other_rate'], 2.0)
+        self.assertAlmostEqual(row['all']['fable_rate'], 2.0)
+
+    def test_a_plan_change_stops_borrowing(self):
+        self.calibrate()  # Max, week of 2026-11-01
+        self.session([cred(ORG_A, '2026-11-09T09:00:00.000Z'),
+                      *reading('p0', None, 0, '2026-11-09T10:00:00.000Z', plan='Pro', reset='2026-11-15T07:00:00.000Z'),
+                      asst('x', ts='2026-11-09T10:30:00.000Z')], sid='later')
+        later = [r for r in self.json('--now', '2026-11-10T12:00:00Z')['totals']['usage'] if r['plan'] == 'Pro'][0]
+        self.assertEqual(later['all']['borrowed_from'], None)
+
+    def test_a_week_before_a_plan_change_borrows_within_its_own_plan(self):
+        self.calibrate()  # Max readings in the week of 2026-11-01
+        self.session([cred(ORG_A, '2026-11-09T09:00:00.000Z'),
+                      *reading('p0', None, 0, '2026-11-09T10:00:00.000Z', plan='Pro',
+                               reset='2026-11-15T07:00:00.000Z')], sid='later')
+        self.session([asst('old', ts='2026-10-27T10:00:00.000Z')], sid='old')  # no reading, before the Max readings
+        rows = self.json('--now', '2026-11-10T12:00:00Z')['totals']['usage']
+        old = next(r for r in rows if r['week'] == '2026-10-25')
+        self.assertEqual((old['plan'], old['all']['borrowed_from']), ('Max', '2026-11-01'))
+
+    def test_a_reset_that_jitters_by_under_a_second_keeps_one_account_week(self):
+        jitter = ['2026-11-08T07:00:00.370Z', '2026-11-08T06:59:59.758Z', '2026-11-08T07:00:00.035Z',
+                  '2026-11-08T06:59:59.550Z']
+        self.session([cred(ORG_A, '2026-11-02T09:00:00.000Z'),
+                      *reading('r0', 0, 0, '2026-11-02T10:00:00.000Z', reset=jitter[0]),
+                      asst('f1', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T10:30:00.000Z'),
+                      *reading('r1', 10, 5, '2026-11-02T11:00:00.000Z', reset=jitter[1]),
+                      asst('o1', u=usage(None, 2_500_000, 0), ts='2026-11-02T11:30:00.000Z'),
+                      *reading('r2', 10, 10, '2026-11-02T12:00:00.000Z', reset=jitter[2]),
+                      asst('f2', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T12:20:00.000Z'),
+                      asst('o2', u=usage(None, 2_500_000, 0), ts='2026-11-02T12:30:00.000Z'),
+                      *reading('r3', 20, 20, '2026-11-02T13:00:00.000Z', reset=jitter[3])], project='proj')
+        self.records([run_record(started='2026-11-02T10:05:00Z', date='2026-11-02T12:55:00Z')])
+        data = self.json()
+        [row] = data['totals']['usage']
+        self.assertEqual((row['week'], row['start'], row['pairs']), ('2026-11-01', '2026-11-01T07:00:00.000Z', 3))
+        self.assertAlmostEqual(row['fable']['rate'], 4.0)
+        self.assertEqual(data['runs'][0]['fable_points'], 10)
+
+    def test_a_plan_that_comes_back_borrows_only_within_its_own_run_of_weeks(self):
+        self.calibrate()  # Max, week of 2026-11-01, with its own rates
+        self.session([cred(ORG_A, '2026-11-09T09:00:00.000Z'),
+                      *reading('p0', None, 0, '2026-11-09T10:00:00.000Z', plan='Pro', reset='2026-11-15T07:00:00.000Z'),
+                      *reading('m0', 0, 0, '2026-11-16T10:00:00.000Z', reset='2026-11-22T07:00:00.000Z')], sid='later')
+        rows = self.json('--now', '2026-11-17T12:00:00Z')['totals']['usage']
+        back = next(r for r in rows if r['week'] == '2026-11-15')
+        self.assertEqual((back['plan'], back['all']['borrowed_from'], back['fable']['borrowed_from']),
+                         ('Max', None, None))
+
+    def test_an_unparsable_reset_falls_back_to_sunday_weeks(self):
+        self.session([cred(ORG_A), *reading('r1', 1, 1, '2026-11-05T10:00:00.000Z', reset='soon')])
+        [row] = self.json()['totals']['usage']
+        self.assertEqual(row['start'], '2026-11-01T07:00:00.000Z')
 
     def test_plan_pair_reads_into_the_json_record_and_steps(self):
         steps = [{'step': 'plan_simplify', 'plan_effort': 'xhigh', 'counts': {'cuts': 1, 'flags': 0}, 'findings': []},
@@ -2106,7 +2343,133 @@ class HealthCheck(Report):
         rows = self.reviewed('tr1', 'Findings: critical=0 important=0 minor=0', subagent_type='task-reviewer',
                              description='Review Task 1')
         step = {'step': 'task_review', 'agent_id': 'tr1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}
-        self.schema2_run([step, SIMPLIFY_STEP], rows, schema=4)
+        self.schema2_run([step, SIMPLIFY_STEP], [cred(ORG_A, self.ts())] + rows, schema=4)
+
+    def test_json_a_runs_tied_step_dispatch_and_scoreboard_row_carry_one_account(self):
+        self.calibrated_review_run()
+        data = self.json()
+        run = data['runs'][0]
+        [d] = [d for d in run['dispatches'] if d['kind'] == 'task_review']
+        board = data['totals']['scoreboard']['task_review']
+        for unit in (d, run['steps'][d['step']], board, run):
+            [entry] = unit['pct_by_account']
+            self.assertEqual(entry['account'], key(ORG_A))
+            self.assertEqual((entry['fable_pct'], entry['all_pct']), (unit['fable_pct'], unit['all_pct']))
+        self.assertEqual(run['steps'][1]['pct_by_account'], [])
+        self.assertEqual(data['totals']['scoreboard']['simplify']['pct_by_account'], [])
+
+    def test_a_windowless_run_stays_unknown_beside_an_account_run(self):
+        self.calibrated_review_run()
+        self.records([run_record(head='nowhere', branch='lost', date='2026-11-06T12:00:00Z')])
+        data = self.json()
+        week = data['totals']['weeks'][0]
+        self.assertEqual(week['pct_unknown'], 1)
+        self.assertEqual([e['account'] for e in week['pct_by_account']], [key(ORG_A)])
+        self.assertIsNotNone(week['all_pct'])
+        lost = next(r for r in data['runs'] if r['record']['head'] == 'nowhere')
+        self.assertEqual((lost['fable_pct'], lost['all_pct'], lost['pct_by_account']), (None, None, []))
+
+    def test_a_single_account_runs_points_by_account_are_its_records(self):
+        self.session([cred(ORG_A, self.ts()), asst('m', ts=self.ts()),
+                      self.record_write('h1', started='2026-11-05T09:00:00Z')], project='proj')
+        self.records([run_record(head='h1', started='2026-11-05T09:00:00Z')])
+        [run] = self.json()['runs']
+        self.assertEqual(run['points_by_account'], [{'account': key(ORG_A), 'fable_points': 10, 'all_points': 10}])
+
+    def test_a_run_across_two_accounts_takes_points_from_each_accounts_readings(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        self.session([cred(ORG_A, self.ts()), *reading('a0', 10, 20, self.ts()), *reading('a1', 30, 50, self.ts()),
+                      self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go\nLedger: {ledger}', ts=self.ts()), cred(ORG_B, self.ts()),
+                      *reading('b0', None, 5, self.ts(), plan='Pro'), *reading('b1', None, 9, self.ts(), plan='Pro'),
+                      self.record_write('h2', started='2026-11-05T09:00:00Z')], project='proj', sid='bbbb')
+        self.records([run_record(head='h2', started='2026-11-05T09:00:00Z')])
+        [run] = self.json()['runs']
+        self.assertEqual((run['fable_points'], run['all_points']), (None, None))
+        self.assertEqual(run['points_by_account'], [
+            {'account': key(ORG_A), 'fable_points': 20, 'all_points': 30},
+            {'account': key(ORG_B), 'fable_points': None, 'all_points': 4}])
+
+    def test_a_run_crossing_its_accounts_reset_has_no_points(self):
+        tue = '2026-11-10T21:00:00.000Z'  # the account's week starts Tuesday 21:00 UTC
+        self.session([cred(ORG_B, '2026-11-02T09:00:00.000Z'),
+                      *reading('p0', None, 1, '2026-11-02T10:00:00.000Z', plan='Pro', reset=tue),
+                      self.record_write('h3', started='2026-11-02T09:00:00Z')], project='proj')
+        self.records([run_record(head='h3', started='2026-11-02T09:00:00Z', date='2026-11-04T12:00:00Z')])
+        [run] = self.json()['runs']
+        self.assertEqual((run['fable_points'], run['all_points']), (None, None))
+        self.assertEqual(run['points_by_account'], [{'account': key(ORG_B), 'fable_points': None, 'all_points': None}])
+
+    def test_a_weeks_points_skip_an_account_with_no_known_value(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        self.session([cred(ORG_A, self.ts()), asst('m', ts=self.ts()), self.record_write('h1')], project='proj',
+                     sid='ra')
+        self.session([cred(ORG_A, self.ts()), *reading('a0', 10, 20, self.ts()), *reading('a1', 30, 50, self.ts()),
+                      self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go\nLedger: {ledger}', ts=self.ts()), cred(ORG_B, self.ts()),
+                      self.record_write('h2', started='2026-11-05T09:00:00Z')], project='proj', sid='bbbb')
+        self.records([run_record(head='h1'), run_record(head='h2', branch='c', started='2026-11-05T09:00:00Z')])
+        data = self.json()
+        y = next(r for r in data['runs'] if r['record']['head'] == 'h2')
+        self.assertEqual(y['points_by_account'], [{'account': key(ORG_A), 'fable_points': 20, 'all_points': 30},
+                                                  {'account': key(ORG_B), 'fable_points': None, 'all_points': None}])
+        [week] = data['totals']['weeks']
+        self.assertEqual((week['fable_points'], week['all_points']), (30, 40))
+        self.assertEqual(week['points_by_account'], [{'account': key(ORG_A), 'fable_points': 30, 'all_points': 40}])
+
+    def test_a_week_of_two_accounts_runs_has_null_points_and_both_entries(self):
+        self.session([cred(ORG_A, self.ts()), asst('m', ts=self.ts()), self.record_write('h1')], project='proj',
+                     sid='ra')
+        self.session([cred(ORG_B, self.ts()), asst('n', ts=self.ts()), self.record_write('h2')], project='proj',
+                     sid='rb')
+        self.records([run_record(head='h1'), run_record(head='h2', branch='c', fable_end=15, all_end=30)])
+        [week] = self.json()['totals']['weeks']
+        self.assertEqual((week['fable_points'], week['all_points']), (None, None))
+        self.assertEqual(week['points_by_account'], [
+            {'account': key(ORG_A), 'fable_points': 10, 'all_points': 10},
+            {'account': key(ORG_B), 'fable_points': 5, 'all_points': 20}])
+
+    def test_a_windowless_runs_points_join_its_weeks_original_account(self):
+        self.session([cred(ORG_A, self.ts()), asst('m', ts=self.ts()), self.record_write('h1')], project='proj')
+        self.records([run_record(head='h1'),
+                      run_record(head='nowhere', branch='lost', date='2026-11-06T12:00:00Z', fable_end=15)])
+        data = self.json()
+        lost = next(r for r in data['runs'] if r['record']['head'] == 'nowhere')
+        self.assertEqual(lost['points_by_account'], [{'account': key(ORG_A), 'fable_points': 5, 'all_points': 10}])
+        [week] = data['totals']['weeks']
+        self.assertEqual((week['fable_points'], week['all_points']), (15, 20))
+        self.assertEqual(week['points_by_account'], [{'account': key(ORG_A), 'fable_points': 15, 'all_points': 20}])
+
+    def test_html_labels_each_accounts_calibration_and_shows_no_points_across_two_accounts(self):
+        self.calibrate()
+        self.calibrate(org=ORG_B, sid='calib-b')
+        self.session([cred(ORG_A, self.ts()), asst('m', ts=self.ts()), self.record_write('h1')], project='proj',
+                     sid='ra')
+        self.session([cred(ORG_B, self.ts()), asst('n', ts=self.ts()), self.record_write('h2')], project='proj',
+                     sid='rb')
+        self.records([run_record(head='h1'), run_record(head='h2', branch='c')])
+        page = self.html()
+        self.assertIn('Points: Fable –, all models –.', page)
+        self.assertIn('<td>2026-11-01</td><td>Max</td><td>2026-11-01T07:00:00.000Z</td>', page)
+        self.assertIn('<td>2026-11-01</td><td>Max 2</td><td>2026-11-01T07:00:00.000Z</td>', page)
+        self.assertNotIn(ORG_A, page)
+        self.assertNotIn(ORG_B, page)
+
+    def test_an_account_without_a_fable_limit_has_null_fable_pct_that_is_not_unknown(self):
+        tue = '2026-11-10T21:00:00.000Z'
+        self.session([cred(ORG_B, '2026-11-04T09:00:00.000Z'),
+                      *reading('p0', None, 0, '2026-11-04T10:00:00.000Z', plan='Pro', reset=tue),
+                      asst('o', u=usage(None, 2_500_000, 0), ts='2026-11-04T10:30:00.000Z'),
+                      *reading('p1', None, 5, '2026-11-04T11:00:00.000Z', plan='Pro', reset=tue),
+                      self.record_write('c0ffee01', started='2026-11-04T09:30:00Z')], project='proj')
+        self.records([run_record(head='c0ffee01', started='2026-11-04T09:30:00Z')])
+        data = self.json()
+        [run] = data['runs']
+        self.assertIsNone(run['fable_pct'])
+        self.assertAlmostEqual(run['all_pct'], 5.0, delta=0.001)  # and the record write's few tokens
+        [week] = data['totals']['weeks']
+        self.assertEqual((week['fable_pct'], week['pct_unknown']), (None, 0))
+        self.assertAlmostEqual(week['all_pct'], run['all_pct'])
 
     def test_json_dispatches_and_tied_steps_carry_the_estimates(self):
         self.calibrated_review_run()
@@ -3214,7 +3577,8 @@ class HealthCheck(Report):
                                      'counts': {'critical': 0, 'important': 1, 'minor': 2, 'unneeded': 0},
                                      'outcomes': {'fixed': 1},
                                      'tokens': {'input': 10, 'output': 10, 'cache_read': 0, 'cache_write': 0},
-                                     'fable_pct': None, 'all_pct': None, 'pct_unknown': 1})
+                                     'fable_pct': None, 'all_pct': None,
+                                     'pct_by_account': [{'account': None, 'fable_pct': None, 'all_pct': None}], 'pct_unknown': 1})
         self.assertEqual({k: board['simplify'][k] for k in ('ran', 'found', 'counts', 'outcomes')},
                          {'ran': 2, 'found': 1, 'counts': {'applied': 3, 'skipped': 1}, 'outcomes': {}})
         self.assertEqual(board['plan_review']['ran'], 0)
@@ -3244,20 +3608,26 @@ class HealthCheck(Report):
             'file': file, 'start': '2026-11-05T10:00:01.000Z', 'end': '2026-11-05T10:00:02.000Z', 'project': None,
             'commands': [], 'skills': [], 'typed': [],
             'models': {'claude-haiku-4-5-20251001': {'input': 1000000, 'output': 0, 'cache_read': 0, 'cache_write': 0,
-                                                     'cost': 1.0, 'fable_pct': 0.0, 'all_pct': None},
+                                                     'cost': 1.0, 'fable_pct': 0.0, 'all_pct': None,
+                                                     'pct_by_account': [{'account': None, 'fable_pct': 0.0, 'all_pct': None}]},
                        'claude-unknown-1': {'input': 10, 'output': 10, 'cache_read': 0, 'cache_write': 0,
-                                            'cost': None, 'fable_pct': None, 'all_pct': None}},
+                                            'cost': None, 'fable_pct': None, 'all_pct': None,
+                                            'pct_by_account': [{'account': None, 'fable_pct': None, 'all_pct': None}]}},
+            'accounts': [None],
             'phases': [{'name': 'unattributed',
-                        'advisor': {'calls': 0, 'cost': 0.0, 'fable_pct': 0.0, 'all_pct': 0.0}, 'models': {
+                        'advisor': {'calls': 0, 'cost': 0.0, 'fable_pct': 0.0, 'all_pct': 0.0,
+                                    'pct_by_account': []}, 'models': {
                 'claude-haiku-4-5-20251001': {'input': 1000000, 'output': 0, 'cache_read': 0, 'cache_write': 0,
                                               'cost': 1.0,
                                               'cost_by_kind': {'input': 1.0, 'output': 0.0, 'cache_read': 0.0,
-                                                               'cache_write': 0.0}, 'fable_pct': 0.0, 'all_pct': None},
+                                                               'cache_write': 0.0}, 'fable_pct': 0.0, 'all_pct': None,
+                                              'pct_by_account': [{'account': None, 'fable_pct': 0.0, 'all_pct': None}]},
                 'claude-unknown-1': {'input': 10, 'output': 10, 'cache_read': 0, 'cache_write': 0, 'cost': None,
-                                     'cost_by_kind': None, 'fable_pct': None, 'all_pct': None}},
-                        'fable_pct': None, 'all_pct': None}],
+                                     'cost_by_kind': None, 'fable_pct': None, 'all_pct': None,
+                                     'pct_by_account': [{'account': None, 'fable_pct': None, 'all_pct': None}]}},
+                        'fable_pct': None, 'all_pct': None, 'pct_by_account': [{'account': None, 'fable_pct': None, 'all_pct': None}]}],
             'efforts': {}, 'startup': False,
-            'advisor': {'calls': 0, 'cost': 0.0, 'fable_pct': 0.0, 'all_pct': 0.0, 'tokens': {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0},
+            'advisor': {'calls': 0, 'cost': 0.0, 'fable_pct': 0.0, 'all_pct': 0.0, 'pct_by_account': [], 'tokens': {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0},
                         'by_role': {}, 'failed': {}, 'weeks': []},
             'notes': {'notes': 0, 'changed': 0, 'missing': 0}, 'refusals': {},
             'context': {'calls': 2, 'tokens': 1000010, 'median_tokens': 500005.0, 'max_tokens': 1000000,
@@ -3268,7 +3638,7 @@ class HealthCheck(Report):
             'warnings': [{'text': 'WARN: session sess-1.jsonl: startup guidelines missing', 'kind': 'startup_missing',
                           'run': None, 'session': file, 'step': None, 'skill': None, 'agent': None}],
             'title': None, 'key': key(file), 'started_by': None, 'goal': None, 'spec': None, 'fable_pct': None,
-            'all_pct': None}])
+            'all_pct': None, 'pct_by_account': [{'account': None, 'fable_pct': None, 'all_pct': None}]}])
         self.assertEqual(data['totals']['scoreboard']['startup'], {'with': 0, 'without': 1})
 
     def test_a_model_without_a_price_is_warned_once_under_its_stripped_id(self):
@@ -3503,7 +3873,9 @@ class HealthCheck(Report):
         self.assertEqual(writing['models']['claude-unknown-1'], {'input': 9000, 'output': 0, 'cache_read': 0,
                                                                  'cache_write': 0, 'cost': None,
                                                                  'cost_by_kind': None, 'fable_pct': None,
-                                                                 'all_pct': None})
+                                                                 'all_pct': None,
+                                                                 'pct_by_account': [{'account': None, 'fable_pct': None,
+                                                                                     'all_pct': None}]})
 
     def test_json_phases_start_at_the_window_and_simplify_runs_to_its_end(self):
         rows = [self.startup(), self.loaded('writing-plans'), self.said(1000)]  # before the run's start
@@ -3667,6 +4039,114 @@ class HealthCheck(Report):
     def by_file(self, name):
         """The --json sessions' name field, by transcript file name."""
         return {os.path.basename(s['file']): s[name] for s in self.json()['sessions']}
+
+    def ledger_write(self, label='Handoff 1', path=None):
+        """A Bash row that appends the ledger line `- label:` to path."""
+        path = path or os.path.join(self.root, 'archive', 'run.md')
+        cmd = f"echo '- {label}: 11:00, 320K, next: task 4' >> '{path}'"
+        return asst(f'w{self.clock}', [tool_use(f'w{self.clock}', 'Bash', {'command': cmd})], ts=self.ts())
+
+    def test_json_a_ledger_handoff_successor_is_started_by_handoff(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        self.session([asst('a1', ts=self.ts()), self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go on\nLedger: {ledger}', ts=self.ts()), asst('b1', ts=self.ts())],
+                     project='proj', sid='bbbb')
+        self.assertEqual(self.by_file('started_by')['bbbb.jsonl'],
+                         {'key': key(os.path.join(self.projects, 'proj', 'aaaa.jsonl')), 'how': 'handoff'})
+
+    def test_a_home_relative_ledger_in_the_brief_ties(self):
+        home = os.path.join(self.root, 'home')
+        ledger = os.path.join(home, '.claude', 'workflow-archive', 'run.md')
+        self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user('Handoff 1: go on\nLedger: ~/.claude/workflow-archive/run.md', ts=self.ts())],
+                     project='proj', sid='bbbb')
+        data = json.loads(self.run_report('--json', env=dict(CLEAN_ENV, HOME=home)))
+        by = {os.path.basename(s['file']): s['started_by'] for s in data['sessions']}
+        self.assertEqual(by['bbbb.jsonl']['how'], 'handoff')
+
+    def test_a_home_relative_ledger_in_backticks_ties(self):
+        home = os.path.join(self.root, 'home')
+        ledger = os.path.join(home, '.claude', 'workflow-archive', 'run.md')
+        self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user('Handoff 1: go on\n- Ledger: `~/.claude/workflow-archive/run.md`', ts=self.ts())],
+                     project='proj', sid='bbbb')
+        data = json.loads(self.run_report('--json', env=dict(CLEAN_ENV, HOME=home)))
+        by = {os.path.basename(s['file']): s['started_by'] for s in data['sessions']}
+        self.assertEqual(by['bbbb.jsonl']['how'], 'handoff')
+
+    def test_a_relative_ledger_in_the_brief_ties_a_relative_write_and_an_absolute_edit(self):
+        relative = '.superpowers/sdd/run/progress.md'
+        self.session([self.ledger_write(path=relative)], project='proj', sid='aaaa')
+        edit = asst('e', [tool_use('e', 'Edit', {'file_path': os.path.join(self.root, 'wt', relative),
+                                                  'old_string': 'Open: x', 'new_string': 'Open: x\n- Handoff 2: 12:00'})],
+                    ts=self.ts())
+        self.session([edit], project='proj', sid='cccc')
+        self.session([user(f'Handoff 1: go on\nLedger (SDD): `{relative}`', ts=self.ts())], project='proj', sid='bbbb')
+        self.session([user(f'Handoff 2: go on\nLedger: `{relative}`', ts=self.ts())], project='proj', sid='dddd')
+        by = self.by_file('started_by')
+        self.assertEqual(by['bbbb.jsonl'], {'key': key(os.path.join(self.projects, 'proj', 'aaaa.jsonl')),
+                                            'how': 'handoff'})
+        self.assertEqual(by['dddd.jsonl'], {'key': key(os.path.join(self.projects, 'proj', 'cccc.jsonl')),
+                                            'how': 'handoff'})
+
+    def test_a_ledger_path_with_spaces_ties(self):
+        ledger = os.path.join(self.root, 'work archive', 'run.md')
+        self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go on\nLedger: {ledger}', ts=self.ts())], project='proj', sid='bbbb')
+        self.assertEqual(self.by_file('started_by')['bbbb.jsonl']['how'], 'handoff')
+
+    def test_an_edit_that_keeps_an_old_handoff_line_is_no_ledger_handoff(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        keep = asst('e', [tool_use('e', 'Edit', {'file_path': ledger, 'old_string': '- Handoff 1: 11:00\nOpen: x',
+                                                  'new_string': '- Handoff 1: 11:00\nOpen: y'})], ts=self.ts())
+        self.session([keep], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go on\nLedger: {ledger}', ts=self.ts())], project='proj', sid='bbbb')
+        self.assertIsNone(self.by_file('started_by')['bbbb.jsonl'])
+
+    def test_a_ledger_grep_is_no_ledger_handoff(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        grep = asst('g', [tool_use('g', 'Bash', {'command': f"grep -n 'Handoff 1:' '{ledger}' 2>/dev/null"})],
+                    ts=self.ts())
+        self.session([grep], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go on\nLedger: {ledger}', ts=self.ts())], project='proj', sid='bbbb')
+        self.assertIsNone(self.by_file('started_by')['bbbb.jsonl'])
+
+    def test_a_ledger_after_another_path_on_its_brief_line_ties(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go on\nWorktree {self.root}/wt, ledger {ledger}', ts=self.ts())],
+                     project='proj', sid='bbbb')
+        self.assertEqual(self.by_file('started_by')['bbbb.jsonl']['how'], 'handoff')
+
+    def test_a_ledger_handoff_successors_brief_goal_is_its_goal(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([user(f'Handoff 1: go on\nGoal: reporting\nLedger: {ledger}', ts=self.ts())],
+                     project='proj', sid='bbbb')
+        self.assertEqual(self.by_file('goal')['bbbb.jsonl'], 'reporting')
+
+    def test_a_brief_naming_another_ledger_ties_nothing(self):
+        self.session([self.ledger_write()], project='proj', sid='aaaa')
+        self.session([user('Handoff 1: go on\nLedger: /elsewhere/run.md', ts=self.ts())], project='proj', sid='bbbb')
+        self.assertIsNone(self.by_file('started_by')['bbbb.jsonl'])
+
+    def test_the_latest_ledger_write_before_the_successor_wins(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
+        self.session([self.ledger_write(path=ledger)], project='proj', sid='cccc')
+        self.session([user(f'Handoff 1: go\nLedger: {ledger}', ts=self.ts())], project='proj', sid='bbbb')
+        self.assertEqual(self.by_file('started_by')['bbbb.jsonl']['key'],
+                         key(os.path.join(self.projects, 'proj', 'cccc.jsonl')))
+
+    def test_a_ledger_write_then_a_start_session_still_names_its_successor(self):
+        ledger = os.path.join(self.root, 'archive', 'run.md')
+        over = asst('big', ts=self.ts(), u=OVER_CAP)
+        self.session([over, self.ledger_write(path=ledger), *self.handoff(f'Handoff 1: go\nLedger: {ledger}')],
+                     project='proj', sid='aaaa')
+        self.session([self.briefed(f'Handoff 1: go\nLedger: {ledger}'), asst('b1', ts=self.ts())],
+                     project='proj', sid='bbbb')
+        s = next(s for s in self.json()['sessions'] if s['file'].endswith('aaaa.jsonl'))
+        self.assertEqual(s['context']['handoff_to'], key(os.path.join(self.projects, 'proj', 'bbbb.jsonl')))
 
     def test_json_a_sessions_goal_is_its_last_goal_line(self):
         self.session([self.says('Path: Full\nGoal: UI slice'), self.says('Now:\nGoal: Brand'),
@@ -3980,6 +4460,13 @@ class HealthCheck(Report):
         self.session(started + [self.turn_end()])
         self.assertEqual(self.cap_warns(), [])
 
+    def test_a_ledger_handoff_write_counts_as_an_offer(self):
+        self.day = CAP_OFFER_FROM
+        write = asst('w', [tool_use('w', 'Bash', {'command': "echo 'Handoff 2: x' >> /tmp/run.md"})], ts=self.ts(),
+                     u=usage(None, 310_000, 0))
+        self.session([write, self.turn_end()])
+        self.assertEqual(self.cap_warns(), [])
+
     def test_a_forks_copied_handoff_raises_its_threshold(self):
         self.day = CAP_OFFER_FROM
         parent = self.handoff(sid='zzzz') + [dict(self.turn_end(), sessionId='zzzz')]
@@ -4092,12 +4579,15 @@ class HealthCheck(Report):
         self.assertEqual(weeks, [
             {'week': '2026-10-25', 'runs': {'full': 1}, 'tasks': 2,
              'findings': {'critical': 1, 'important': 0, 'minor': 0, 'unneeded': 0}, 'fix_rounds': 1, 'stops': 1,
-             'fable_points': None, 'all_points': None, 'cost': None, 'minutes_per_run': 60.0, 'later_fixes': 0,
-             'fable_pct': None, 'all_pct': None, 'pct_unknown': 1},
+             'fable_points': None, 'all_points': None, 'points_by_account': [], 'cost': None, 'minutes_per_run': 60.0,
+             'later_fixes': 0, 'fable_pct': None, 'all_pct': None, 'pct_by_account': [], 'pct_unknown': 1},
             {'week': '2026-11-01', 'runs': {'full': 1, 'small': 2}, 'tasks': 5,
              'findings': {'critical': 0, 'important': 0, 'minor': 2, 'unneeded': 0}, 'fix_rounds': 0, 'stops': 0,
-             'fable_points': 20, 'all_points': 12, 'minutes_per_run': 75.0, 'later_fixes': 0,
-             'fable_pct': 0.0, 'all_pct': None, 'pct_unknown': 3},
+             'fable_points': 20, 'all_points': 12,
+             'points_by_account': [{'account': None, 'fable_points': 20, 'all_points': 12}],
+             'minutes_per_run': 75.0, 'later_fixes': 0,
+             'fable_pct': 0.0, 'all_pct': None,
+             'pct_by_account': [{'account': None, 'fable_pct': 0.0, 'all_pct': None}], 'pct_unknown': 3},
         ])
         # a schema 1 run's window has no required-skill check, so its missing skills are unknown
         self.assertIsNotNone(data['runs'][1]['window'])

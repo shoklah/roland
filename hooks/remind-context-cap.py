@@ -3,9 +3,11 @@
 The rule is scripts/workflow-report.py's cap_slips. Reading the session's transcript in file order, the threshold
 starts at CONTEXT_CAP; an offer moves it to the latest context plus OFFER_STEP, but never under the cap, and a
 compaction's summary row puts it back to the cap. An offer is a wrap-up action or an AskUserQuestion option whose
-label OFFER_LABEL matches, or a start_session call whose brief starts with HANDOFF_MARKER. When the latest context is
-over the threshold, the hook holds the turn and tells the model to make the offer, naming compaction as well from
-COMPACT_AT. A turn already continuing because of a Stop hook is never held again, so the hold happens once.
+label OFFER_LABEL matches, a start_session call whose brief starts with HANDOFF_MARKER, or the session's own
+Bash, Edit or Write call that adds a ledger's `Handoff <n>:` line not written earlier in the transcript. When the
+latest context is over the threshold, the hook holds the turn and tells the model to make the offer, naming
+compaction as well from COMPACT_AT. A turn already continuing because of a Stop hook is never held again, so the hold
+happens once.
 
 If the hook itself breaks, or the transcript can't be read, the turn ends: a bug here must not stop sessions ending.
 """
@@ -18,6 +20,7 @@ import sys
 WRAP_UP = 'mcp__ccd_turn__wrap_up'
 START_SESSION = 'mcp__ccd_session__start_session'
 HANDOFF_MARKER = re.compile(r'^Handoff \d+:')
+LEDGER_HANDOFF = re.compile(r'^(?:[-*] )?(Handoff \d+):', re.M)
 CONTEXT_CAP = 300_000
 OFFER_STEP = 50_000
 COMPACT_AT = 450_000
@@ -46,10 +49,41 @@ COMPACT_REASON = (f'Context is {{}}K, past {COMPACT_AT // 1000}K. Before ending 
                   'where there is no box. A skip means not now.')
 
 
-def is_offer(block):
+# Copied from scripts/workflow-report.py: keep them the same.
+def added_handoffs(block):
+    """The LEDGER_HANDOFF labels a Bash, Edit or Write tool_use block adds, each once: those in a Bash command that
+    writes a file (a > or >> redirect, not to a descriptor or /dev/null, or tee), where each quote starts a line since
+    an echo quotes the line it writes, in a Write's content, or in an Edit's new_string that its old_string does not
+    hold."""
+    inp, name = block.get('input'), block.get('name')
+    key = {'Bash': 'command', 'Write': 'content', 'Edit': 'new_string'}.get(name) if isinstance(name, str) else None
+    if block.get('type') != 'tool_use' or not isinstance(inp, dict) or not isinstance(inp.get(key), str):
+        return []
+    if name == 'Bash' and not re.search(r'(?<![\d&>])>>?(?!&|\s*/dev/null)|\btee\b', inp[key]):
+        return []
+    text = re.sub('[\'"]', '\n', inp[key]) if name == 'Bash' else inp[key]
+    old = inp.get('old_string') if name == 'Edit' else None
+    kept = set(LEDGER_HANDOFF.findall(old)) if isinstance(old, str) else set()
+    return [label for label in dict.fromkeys(LEDGER_HANDOFF.findall(text)) if label not in kept]
+
+
+# Copied from scripts/workflow-report.py: keep them the same.
+def own_row(row, path):
+    """Whether row is the transcript's own: its sessionId is missing or the file's name, so not a fork's copy."""
+    sid = row.get('sessionId')
+    return sid is None or sid == os.path.basename(path)[:-len('.jsonl')]
+
+
+def is_offer(block, own, ledgered):
+    """Whether block is an offer; a ledger handoff counts in an own row, for a label not in ledgered, the labels
+    written earlier, which it adds."""
     inp = block.get('input')
     if block.get('type') != 'tool_use' or not isinstance(inp, dict):
         return False
+    new = [label for label in added_handoffs(block) if label not in ledgered] if own else []
+    if new:
+        ledgered.update(new)
+        return True
     if block.get('name') == START_SESSION:
         return isinstance(inp.get('prompt'), str) and bool(HANDOFF_MARKER.match(inp['prompt']))
     if block.get('name') == WRAP_UP:
@@ -67,7 +101,7 @@ def latest_and_threshold(path):
 
     Each assistant row's context is taken as it comes, without the reporter's once-per-message pick by output tokens,
     since a message's rows share their input side."""
-    latest, threshold = 0, CONTEXT_CAP
+    latest, threshold, ledgered = 0, CONTEXT_CAP, set()
     with open(path, 'rb') as transcript:
         for line in transcript:
             if not any(needle in line for needle in NEEDLES):  # Parsing only these keeps a huge transcript fast.
@@ -88,7 +122,12 @@ def latest_and_threshold(path):
                 iterations = [i for i in usage.get('iterations') or [] if isinstance(i, dict)]
                 own = [i for i in iterations if i.get('type') == 'message'] if iterations else [usage]
                 latest = context_tokens(own)
-            if any(isinstance(block, dict) and is_offer(block) for block in message.get('content') or []):
+            # As in the reporter, a fork's copied ledger write is no offer; every block is read, so each label counts
+            # once.
+            mine = own_row(row, path)
+            offers = [isinstance(block, dict) and is_offer(block, mine, ledgered)
+                      for block in message.get('content') or []]
+            if any(offers):
                 threshold = max(CONTEXT_CAP, latest + OFFER_STEP)
     return latest, threshold
 

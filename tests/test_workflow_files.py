@@ -295,6 +295,16 @@ class AgentFiles(unittest.TestCase):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 
+    def test_the_section_offers_a_handoff_to_the_other_account(self):
+        text = read('claude-md/agentic-workflow.md')
+        for phrase in ('Hand off to other account', 'workflow-accounts.json', 'CLAUDE_CODE_ORGANIZATION_UUID',
+                       'git rev-parse --show-toplevel'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_the_readme_tells_the_owner_to_label_each_account(self):
+        self.assertIn('workflow-accounts.json', read('README.md'))
+
 
 if __name__ == '__main__':
     unittest.main()

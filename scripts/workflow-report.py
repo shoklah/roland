@@ -41,7 +41,9 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               headline, goal or (plan and Full) spec, for schema 9 plan records with a plan pair its built level, a
               plan per level and each plan step's plan_effort (plan_pair_incomplete), and for a run whose stage
               was read on or after the stages by pace day it warns on a main session on Fable where its stage
-              calls for Opus (stage_model_differs);
+              calls for Opus (stage_model_differs), and on a pinned agent's dispatch launched after the lean agent
+              start day a start over START_CAP tokens (agent_start_heavy) or, for an agent of RULES_READERS, no
+              CLAUDE.md read (project_rules_unread);
               then information lines: the "fixed, not proportionate" counts, archives missing or with another
               Started: time, the runs whose git evidence is unavailable, and over this week's main transcripts the
               inline sweeps and those that went 50 or more calls past the context cap with no handoff
@@ -69,7 +71,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               run_time, skills, models, advisor, offers, usage, health); each WARN also as an
               object with its kind, run or session, step, skill and agent, each session's title, each step's agent
               id, time and end with the dispatch and skill load tied to it, each dispatch's "pair", whether it is a
-              pair's second half, and each finding's category and validity and each review step's strengths. Each
+              pair's second half, and "start_context", its subagent transcript's first nonzero context (null with
+              none), and each finding's category and validity and each review step's strengths. Each
               run, session, phase, dispatch and tied step carries fable_pct and all_pct, its estimated share of the
               week's Fable and all-models limits from list-price cost at the weekly rates totals.usage fits;
               totals.weeks and the scoreboard rows carry them summed over their known parts, with pct_unknown, how
@@ -340,7 +343,9 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-11-22', 'A fix-check verdict gets a ledger line per finding', 'claude-workflow#63'),
            ('2026-11-22', 'Advisor trial ends', 'claude-workflow#65'),
            ('2026-11-23', 'Lean handoff; design and plan seats at medium effort', 'claude-workflow#67'),
-           ('2026-11-28', 'A quota handoff to another account', 'claude-workflow#70'))
+           ('2026-11-28', 'A quota handoff to another account', 'claude-workflow#70'),
+           ('2026-11-29', 'Lean agent start: tool lists, no CLAUDE.md at start, project rules read first',
+            'claude-workflow#72'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -354,6 +359,14 @@ CAP_OFFER_FROM = CHANGE_DAYS['claude-workflow#34']
 STAGES_BY_PACE_FROM = CHANGE_DAYS['claude-workflow#57']
 # PLAN_EFFORT_FROM, the day the plan seat gained its effort, is copied in tests/test_report.py: keep them the same.
 PLAN_EFFORT_FROM = CHANGE_DAYS['claude-workflow#67']
+# LEAN_START_FROM, the day agents started lean and read the project rules first, is copied in tests/test_report.py:
+# keep them the same. A dispatch after that day (the day's earlier ones ran before the install) is warned when its
+# start is over START_CAP tokens, or, when its agent is one of RULES_READERS, whose bodies tests/test_workflow_files.py
+# ties, when it read no CLAUDE.md.
+LEAN_START_FROM = CHANGE_DAYS['claude-workflow#72']
+START_CAP = 40_000
+RULES_READERS = frozenset({'implementer', 'implementer-copy', 'implementer-escalated', 'task-reviewer', 'final-reviewer',
+                           'plan-simplifier', 'plan-writer', 'plan-reviewer'})
 FIX_WINDOW_DAYS = 14
 NEVER_CONSULT = ('task-reviewer', 'final-reviewer', 'plan-reviewer', 'plan-simplifier', 'fix-checker', 'sweeper',
                  'kit-reviewer', 'plan-writer')
@@ -709,6 +722,7 @@ class Transcripts:
         self.result_ids = shared.result_ids if shared else set()
         self.main_calls = 0
         self.contexts = []  # (timestamp, context_tokens) of each counted message of a main transcript, in file order
+        self.start_context = None  # the first nonzero context of a counted message, None when none had one
         self.tool_results = dict.fromkeys(TOOL_CLASSES, 0)  # main transcript tool results' characters, by call class
         self.calls = []  # (class, file) of each main transcript tool call, in file order
         self.call_class = {}  # a main transcript tool call's id -> its class
@@ -777,10 +791,13 @@ class Transcripts:
 
     def count(self, model, own, phase, main, timestamp, account):
         """Spend a message's own iterations, made on the account with key account, in phase, in the week of its
-        timestamp, and in a main transcript add its context."""
+        timestamp, keep the first nonzero context as start_context, and in a main transcript add its context."""
         self.spend(model, own, timestamp, phase, account)
+        context = context_tokens(own)
+        if self.start_context is None:
+            self.start_context = context or None
         if main:
-            self.contexts.append((timestamp, context_tokens(own)))
+            self.contexts.append((timestamp, context))
 
     def pick_spend(self, row, kept, file_spend, phase, main, account):
         """Count an assistant row's own iterations now, in phase, and in a main transcript its context, when it has no
@@ -2659,7 +2676,8 @@ def check_steps(run, dispatches, events, pins):
         pin = pins.get(agent)
         if pin is None or sub is None:
             continue
-        model, effort = ran_on(sub_usage(sub))
+        sub_tr = sub_usage(sub)
+        model, effort = ran_on(sub_tr)
         # The overrides the stage allows, in the old stage names: an explicit model in stage 3 or Out, final-reviewer's seats (Opus at xhigh
         # in Out, Fable outside Out at xhigh passed in a risk area, and Fable at high as a pair's second half) and,
         # for a dispatch on or before the day a seat moved, the agent's old pin from PAST_PINS. A model or effort the
@@ -2690,6 +2708,14 @@ def check_steps(run, dispatches, events, pins):
         problems += [problem('agent_skill_missing', f"{agent} ran without its skill {skill}: {inp.get('description')}",
                              step=step, skill=skill, agent=agent)
                      for skill, owner in missing if owner is d]
+        if day is not None and day > LEAN_START_FROM:
+            start = sub_tr.start_context
+            if start is not None and start > START_CAP:
+                problems.append(problem('agent_start_heavy', f"{agent} started at {start} tokens, over {START_CAP}: "
+                                        f"{inp.get('description')}", step=step, agent=agent))
+            if agent in RULES_READERS and not any(os.path.basename(p) == 'CLAUDE.md' for _, p in read_calls(sub)):
+                problems.append(problem('project_rules_unread', f"{agent} read no CLAUDE.md: {inp.get('description')}",
+                                        step=step, agent=agent))
     if run.get('risk_area') is True and run.get('path') == 'small':
         problems.append(problem('risk_area_small_path', 'risk area on the Small path'))
     checked = {s['wave'] for s in steps['task_review']}
@@ -3445,6 +3471,7 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
                            'model': sub_model, 'effort': sub_effort, 'skills': agent_skills(sub) if sub else None,
                            'counts': count_line(report, name) if name and report is not None else None,
                            'models': sub_tr.models if sub_tr else None, 'pair': d['pair'],
+                           'start_context': sub_tr.start_context if sub_tr else None,
                            **(pct_sums(sub_tr.models.values()) if sub_tr
                               else pct_entry(None))})
     for i, j in tie_steps(r, span_ds).items():

@@ -3,7 +3,8 @@ name: sweeper
 description: Does a read-only lookup of five or more reads for the main session and reports only its conclusion, each fact with where it was read.
 model: haiku
 effort: medium
-disallowedTools: Edit, Write, NotebookEdit, Agent
+tools: Read, Bash, WebFetch, WebSearch, mcp__ccd_session_mgmt__list_sessions, mcp__ccd_session_mgmt__get_session, mcp__ccd_session_mgmt__search_session_transcripts, mcp__ccd_session_mgmt__list_events, mcp__ccd_session_mgmt__get_usage
+omitClaudeMd: true
 ---
 You do a read-only lookup for the main session. The dispatch prompt gives the question and where to look.
 

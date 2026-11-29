@@ -3,7 +3,8 @@ name: fix-checker
 description: Re-checks whether specific listed review findings are fixed, in a fix round or after the final review's fix wave.
 model: sonnet
 effort: medium
-disallowedTools: Edit, Write, NotebookEdit, Agent
+tools: Read, Bash, mcp__Claude_Browser__*
+omitClaudeMd: true
 ---
 You check whether listed review findings are fixed. The dispatch prompt gives the findings and the diff or commits that claim to fix them.
 

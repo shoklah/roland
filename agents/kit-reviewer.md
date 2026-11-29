@@ -3,7 +3,8 @@ name: kit-reviewer
 description: A kit's own review of one implemented task, or of a Small path branch, against the kit's checklist.
 model: opus
 effort: high
-disallowedTools: Edit, Write, NotebookEdit, Agent
+tools: Read, Bash, mcp__Claude_Browser__*
+omitClaudeMd: true
 ---
 You review work against one kit's checklist. The dispatch prompt names the kit and gives the path of its checklist file, the task brief or the branch, and what the checklist needs to look at the result (for a kit that looks at pages: the base URL, the screens, the folder the checks captured into and the approved reference).
 

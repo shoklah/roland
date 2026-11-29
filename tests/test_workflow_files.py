@@ -2,6 +2,7 @@
 
 Run with: /usr/bin/python3 -I tests/test_workflow_files.py
 """
+import importlib.util
 import json
 import os
 import re
@@ -11,27 +12,37 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
 AGENTS_DIR = os.path.join(ROOT, 'agents')
+REPORTER = os.path.join(ROOT, 'scripts', 'workflow-report.py')
 # Copied from tests/test_report.py, since tests can't import each other: keep them the same.
 PYTHON = '/usr/bin/python3'
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
+READ_FIRST = 'with the Read tool, in parts by offset when'
 GUIDELINES = 'andrej-karpathy-skills:karpathy-guidelines'
 TDD = 'test-driven-development'
-REVIEWER_TOOLS = 'Edit, Write, NotebookEdit, Agent'
+BROWSER = 'mcp__Claude_Browser__*'
+IMPLEMENTER_TOOLS = 'Read, Edit, Write, Bash, Monitor, TaskStop, WebFetch, ' + BROWSER
+REVIEWER_TOOLS = 'Read, Bash, WebFetch, ' + BROWSER          # task-, final-, plan-reviewer
+CHECKER_TOOLS = 'Read, Bash, ' + BROWSER                     # fix-checker, kit-reviewer
+SIMPLIFIER_TOOLS = 'Read, Bash'
+WRITER_TOOLS = 'Read, Edit, Write, Bash, WebFetch'           # plan-writer
+SWEEPER_TOOLS = ('Read, Bash, WebFetch, WebSearch, mcp__ccd_session_mgmt__list_sessions, '
+                 'mcp__ccd_session_mgmt__get_session, mcp__ccd_session_mgmt__search_session_transcripts, '
+                 'mcp__ccd_session_mgmt__list_events, mcp__ccd_session_mgmt__get_usage')
 
-# Each agent's model, effort, disallowed tools and preloaded skills, as the README's model table sets them.
+# Each agent's model, effort, tools and preloaded skills, as the README's model table sets them.
 ROLES = {
-    'implementer': ('opus', 'medium', 'Agent', [GUIDELINES, TDD]),
-    'implementer-copy': ('sonnet', 'medium', 'Agent', [GUIDELINES, TDD]),
-    'implementer-escalated': ('fable', 'high', 'Agent', [GUIDELINES, TDD]),
+    'implementer': ('opus', 'medium', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
+    'implementer-copy': ('sonnet', 'medium', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
+    'implementer-escalated': ('fable', 'high', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
     'plan-reviewer': ('fable', 'high', REVIEWER_TOOLS, [GUIDELINES]),
-    'plan-simplifier': ('opus', 'high', REVIEWER_TOOLS, [GUIDELINES]),
+    'plan-simplifier': ('opus', 'high', SIMPLIFIER_TOOLS, [GUIDELINES]),
     'task-reviewer': ('opus', 'high', REVIEWER_TOOLS, [GUIDELINES]),
-    'fix-checker': ('sonnet', 'medium', REVIEWER_TOOLS, None),
+    'fix-checker': ('sonnet', 'medium', CHECKER_TOOLS, None),
     'final-reviewer': ('fable', 'high', REVIEWER_TOOLS, [GUIDELINES]),
-    'sweeper': ('haiku', 'medium', REVIEWER_TOOLS, None),
-    'kit-reviewer': ('opus', 'high', REVIEWER_TOOLS, None),
-    'plan-writer': ('fable', None, 'Agent', [GUIDELINES, 'writing-plans']),
+    'sweeper': ('haiku', 'medium', SWEEPER_TOOLS, None),
+    'kit-reviewer': ('opus', 'high', CHECKER_TOOLS, None),
+    'plan-writer': ('fable', None, WRITER_TOOLS, [GUIDELINES, 'writing-plans']),
 }
 
 
@@ -65,10 +76,11 @@ class AgentFiles(unittest.TestCase):
     def test_every_agent_matches_the_role_table(self):
         files = sorted(f for f in os.listdir(AGENTS_DIR) if not f.startswith('.'))
         self.assertEqual(files, sorted(name + '.md' for name in ROLES))
-        for name, (model, effort, disallowed, skills) in ROLES.items():
+        for name, (model, effort, tools, skills) in ROLES.items():
             with self.subTest(agent=name):
                 fields, body = frontmatter(read(os.path.join('agents', name + '.md')))
-                expected = {'name': name, 'model': model, 'effort': effort, 'disallowedTools': disallowed}
+                expected = {'name': name, 'model': model, 'effort': effort, 'tools': tools,
+                            'omitClaudeMd': 'true'}
                 if effort is None:
                     del expected['effort']
                 if skills is not None:
@@ -78,6 +90,13 @@ class AgentFiles(unittest.TestCase):
                 self.assertTrue(description)
                 self.assertEqual(fields, expected)
                 self.assertTrue(body.strip())
+
+    def test_rule_readers_match_the_reporter(self):
+        spec = importlib.util.spec_from_file_location('reporter', REPORTER)
+        reporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reporter)
+        readers = {name for name in ROLES if READ_FIRST in frontmatter(read(os.path.join('agents', name + '.md')))[1]}
+        self.assertEqual(reporter.RULES_READERS, readers)
 
     def test_checked_agents_end_with_their_count_line(self):
         lines = {'fix-checker': '`Verdicts: fixed=N not_proportionate=N open=N`',
@@ -95,8 +114,7 @@ class AgentFiles(unittest.TestCase):
         self.assertIn('`Verdicts: fixed=N not_proportionate=N open=N`', body)
 
     def schema_categories(self):
-        script = os.path.join(ROOT, 'scripts', 'workflow-report.py')
-        out = subprocess.run([PYTHON, '-I', script, '--schema'], capture_output=True, text=True, check=True,
+        out = subprocess.run([PYTHON, '-I', REPORTER, '--schema'], capture_output=True, text=True, check=True,
                              env=CLEAN_ENV, timeout=60)
         return json.loads(out.stdout)['category_list']
 

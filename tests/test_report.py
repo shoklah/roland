@@ -31,6 +31,7 @@ PAIRS_FROM = '2026-11-11'
 CAP_OFFER_FROM = '2026-11-12'
 STAGES_BY_PACE_FROM = '2026-11-17'  # CHANGE_DAYS['claude-workflow#57'] in scripts/workflow-report.py: keep them the same.
 PLAN_EFFORT_FROM = '2026-11-23'  # CHANGE_DAYS['claude-workflow#67'] in scripts/workflow-report.py: keep them the same.
+LEAN_START_FROM = '2026-11-29'  # CHANGE_DAYS['claude-workflow#72'] in scripts/workflow-report.py: keep them the same.
 
 
 # Copied from scripts/workflow-report.py's unit_key, since tests can't import the script: keep them the same.
@@ -42,9 +43,9 @@ ADVISOR = {'type': 'advisor_message', 'model': 'claude-fable-5-1', 'input_tokens
            'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
 
 
-def usage(iterations=None, input_tokens=10, output_tokens=10):
-    u = {'input_tokens': input_tokens, 'output_tokens': output_tokens, 'cache_read_input_tokens': 0,
-         'cache_creation_input_tokens': 0}
+def usage(iterations=None, input_tokens=10, output_tokens=10, cache_write=0, cache_read=0):
+    u = {'input_tokens': input_tokens, 'output_tokens': output_tokens, 'cache_read_input_tokens': cache_read,
+         'cache_creation_input_tokens': cache_write}
     if iterations is not None:
         u['iterations'] = iterations
     return u
@@ -2339,6 +2340,33 @@ class HealthCheck(Report):
             ('abc123', launched[0]['timestamp'], None),
             (None, odd[0]['timestamp'], None)])
 
+    def test_a_dispatch_carries_its_start_context(self):
+        def u(output, cache_write, cache_read):
+            return usage(None, 2, output, cache_write, cache_read)
+        rows = []
+        self.subagent('implementer', [asst('a1', ts=self.ts(), u=u(10, 30000, 0)),
+                                      asst('a2', ts=self.ts(), u=u(10, 0, 31000))],
+                      project='proj', aid='sa', tid='sa')
+        rows += self.agent('sa', subagent_type='implementer', description='Implement Task 1')
+        self.subagent('implementer', [asst('b1', ts=self.ts(), u=u(5, 30000, 0)),
+                                      asst('b1', ts=self.ts(), u=u(50, 30000, 0)),
+                                      asst('b2', ts=self.ts(), u=u(10, 0, 31000))],
+                      project='proj', aid='sb', tid='sb')
+        rows += self.agent('sb', subagent_type='implementer', description='Implement Task 2')
+        bare = asst('c1', ts=self.ts())
+        del bare['message']['usage']
+        self.subagent('implementer', [bare], project='proj', aid='sc', tid='sc')
+        rows += self.agent('sc', subagent_type='implementer', description='Implement Task 3')
+        rows += self.agent('sd', subagent_type='implementer', description='Implement Task 4')
+        # A first message with no context gives way to the first nonzero one.
+        self.subagent('implementer', [asst('e1', ts=self.ts(), u=usage(None, 0, 10)),
+                                      asst('e2', ts=self.ts(), u=u(10, 30000, 0))],
+                      project='proj', aid='se', tid='se')
+        rows += self.agent('se', subagent_type='implementer', description='Implement Task 5')
+        self.schema2_run([SIMPLIFY_STEP], rows)
+        dispatches = self.json()['runs'][0]['dispatches']
+        self.assertEqual([d['start_context'] for d in dispatches], [30002, 30002, None, None, 30002])
+
     def test_steps_tie_to_dispatches_by_agent_id_or_when_alone(self):
         def step(kind, agent_id=None, **more):
             return dict({'step': kind, 'agent_id': agent_id, 'counts': {}, 'findings': []}, **more)
@@ -2824,6 +2852,45 @@ class HealthCheck(Report):
                 args = ('--agents', self.pins(), '--now', '2026-11-11T12:00:00Z')
                 self.assertEqual(self.health(*args), expected)
                 self.assertEqual(self.kinds(*args), ['agent_off_pin'] if expected[0].startswith('WARN') else [])
+
+    def test_lean_start_checks(self):
+        # The checks judge from the day after the install day, since that day's earlier dispatches ran before it.
+        after = (datetime.date.fromisoformat(LEAN_START_FROM) + datetime.timedelta(days=1)).isoformat()
+        cases = (
+            # (case, agent, dispatch day, start context or None for no usage, reads CLAUDE.md, expected kinds)
+            ('lean, read', 'final-reviewer', after, 20000, True, []),
+            ('heavy', 'final-reviewer', after, 40001, True, ['agent_start_heavy']),
+            ('at the cap', 'fix-checker', after, 40000, False, []),
+            ('unread', 'implementer', after, 20000, False, ['project_rules_unread']),
+            ('on the install day', 'implementer', LEAN_START_FROM, 90000, False, []),
+            ('unpinned', 'general-purpose', after, 90000, False, []),
+            ('no usage', 'final-reviewer', after, None, True, []),
+        )
+        for case, agent, day, start, reads, expected in cases:
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                self.day = day
+                rows = [asst('s1', ts=self.ts(), u=usage(None, 0, 10, start or 0))]
+                if reads:
+                    rows.append(asst('s2', [tool_use('rd', 'Read', {'file_path': '/repo/CLAUDE.md'})], ts=self.ts()))
+                rows.append(asst('s3', [{'type': 'text', 'text': CLEAN}], ts=self.ts()))
+                if start is None:
+                    for row in rows:
+                        del row['message']['usage']
+                self.subagent(agent, rows, project='proj', aid='lx', tid='lx')
+                dispatch = self.agent('lx', subagent_type=agent, description='Review')
+                self.schema2_run([SIMPLIFY_STEP, FINAL_STEP], dispatch, started=day + 'T09:00:00Z',
+                                 date=day + 'T12:00:00Z')
+                next_day = (datetime.date.fromisoformat(day) + datetime.timedelta(days=1)).isoformat()
+                args = ('--agents', self.pins(), '--now', next_day + 'T12:00:00Z')
+                new = ('agent_start_heavy', 'project_rules_unread')
+                self.assertEqual([k for k in self.kinds(*args) if k in new], expected)
+                lines = '\n'.join(self.health(*args)) if expected else ''
+                if 'agent_start_heavy' in expected:
+                    self.assertIn(f'{agent} started at {start} tokens, over 40000: Review', lines)
+                if 'project_rules_unread' in expected:
+                    self.assertIn(f'{agent} read no CLAUDE.md: Review', lines)
 
     def test_agent_off_pin_follows_the_stage_by_the_day_it_was_read(self):
         # The stage's meaning is the started day's; every dispatch runs on 2026-11-20, past final-reviewer's PAST_PINS row.
@@ -3686,7 +3753,8 @@ class HealthCheck(Report):
 
     def test_each_stage_table_day_is_its_changes_row(self):
         changes = self.json()['changes']
-        for ref, day in (('claude-workflow#57', STAGES_BY_PACE_FROM), ('claude-workflow#67', PLAN_EFFORT_FROM)):
+        for ref, day in (('claude-workflow#57', STAGES_BY_PACE_FROM), ('claude-workflow#67', PLAN_EFFORT_FROM),
+                         ('claude-workflow#72', LEAN_START_FROM)):
             with self.subTest(ref=ref):
                 self.assertEqual([r['date'] for r in changes if r['ref'] == ref], [day])
 

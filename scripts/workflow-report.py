@@ -394,13 +394,14 @@ USAGE_TOOL = 'mcp__ccd_session_mgmt__get_usage'
 MIN_POINTS = 5
 CHUNK_POINTS = 5
 MIN_CHUNKS = 3
-# A start_session brief that starts with this hands its run off to the new session, when its result names a session;
-# the new session's first user row holds the brief.
+# A start_session brief that starts with this hands its run off to the new session, when its result names a session or
+# a proposed task card the owner may start; the new session's first user row holds the brief.
 HANDOFF_MARKER = re.compile(r'^Handoff \d+:')
 # A ledger line that hands a run off, a leading list marker allowed, and its label; with added_handoffs, copied in
 # hooks/remind-context-cap.py: keep them the same.
 LEDGER_HANDOFF = re.compile(r'^(?:[-*] )?(Handoff \d+):', re.M)
-SESSION_ID = re.compile(r'session_id: local_([0-9a-f-]+)')
+# A start_session result that names the session it started or the task card it proposed.
+STARTED_OR_PROPOSED = re.compile(r'session_id: local_|task_id: task_')
 # The context cap in claude-md/agentic-workflow.md's **Context cap** bullet, and what a handoff offer is and how far
 # it moves the next one's threshold, copied in hooks/remind-context-cap.py: keep them the same.
 CONTEXT_CAP = 300_000
@@ -537,7 +538,7 @@ RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
 # Each stage table with its install day, oldest first; the first has none.
 STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED), (PLAN_EFFORT_FROM, RECOMMENDED))
 JSON_VERSION = 1
-CACHE_VERSION = 18
+CACHE_VERSION = 19
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
 GRIDS = {}  # account key -> (timestamps, minute resets) of its readings whose reset parses; report_data sets it first
@@ -1764,9 +1765,11 @@ def scan_events(path):
     command, its first text that COMMAND matches, ('wrote', path) for a Write or Edit of a spec or plan, ('title',
     text) for a custom-title row, ('start', prompt) for an own_row START_SESSION call with a prompt, whatever its
     result, ('handoff', brief) at the time of any START_SESSION call whose brief starts with HANDOFF_MARKER, a fork's
-    copied one included, added when its result names a session, ('handoff', f'ledger:{label}:{target}') for the first
-    own_row Bash, Edit or Write call that added_handoffs gives label for, target its file_path, or for Bash its command
-    through expand_home, ('compact', None) for a compaction's summary row,
+    copied one included, added when its result names a session or a proposed task card (a card is the handoff made,
+    as the hook counts it, though it ties a successor only once a session starts from it),
+    ('handoff', f'ledger:{label}:{target}') for the first own_row Bash, Edit or Write call that added_handoffs gives
+    label for, target its file_path, or for Bash its command through expand_home, ('compact', None) for a compaction's
+    summary row,
     ('goal', name or None) for each goal_lines line of an own_row assistant text block, ('offer', None) for a WRAP_UP
     call with an action label, or an ASK_USER call with an option label, that OFFER_LABEL matches, and ('turn_end',
     held) for a stop_hook_summary row, held when the line just before it is a Stop hook's hook_blocking_error attachment
@@ -1870,7 +1873,7 @@ def scan_events(path):
                         if block.get('tool_use_id') in handoffs:
                             pending.pop(block['tool_use_id'])
                             called, brief = handoffs.pop(block['tool_use_id'])
-                            if SESSION_ID.search(result_text(block)):
+                            if STARTED_OR_PROPOSED.search(result_text(block)):
                                 events.append((called, 'handoff', brief))
                             continue
                         # Only an Agent call's own error says its agent type was not found or the guard refused it.
@@ -2002,18 +2005,24 @@ def first_user_text(path):
 def briefed_map(projects_root, kind):
     """{successor path: (path, timestamp, brief)} for each event of kind ('handoff' or 'start') in the main
     transcripts: another main transcript whose first user row holds the event's brief is its successor, path the
-    transcript that made the call, at the call's time; the first found by path wins. A handoff counts only with an
-    own start event of the same time and brief, so a fork's copied handoff call ties no successor."""
+    transcript that made the call, at the time of its latest such call at or before the successor's first row, so a
+    card proposed first and never clicked yields to the call that started it; the first found by path wins. A handoff
+    counts only with an own start event of the same time and brief, so a fork's copied handoff call ties no
+    successor."""
     mains = main_transcripts(projects_root)
     found = {}
     for path in mains:
         events = transcript_events(path)[0]
         starts = {(timestamp, brief) for timestamp, k, brief in events if k == 'start'}
+        latest = {}
         for timestamp, k, brief in events:
             if k == kind and (k == 'start' or (timestamp, brief) in starts):
                 for successor in mains:
-                    if successor != path and brief in first_user_text(successor):
-                        found.setdefault(successor, (path, timestamp, brief))
+                    if (successor != path and brief in first_user_text(successor)
+                            and (successor not in latest or timestamp <= (file_usage(successor)['first'] or ''))):
+                        latest[successor] = (path, timestamp, brief)
+        for successor, tie in latest.items():
+            found.setdefault(successor, tie)
     return found
 
 

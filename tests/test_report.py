@@ -1542,11 +1542,11 @@ class HealthCheck(Report):
         self.assertNotIn('pairs:', brief)
         self.assertEqual(len(brief.splitlines()), 3)
 
-    def handed_off(self, calls):
+    def handed_off(self, calls, brief=None):
         """An old session aaaa that dispatches an implementer, then makes calls, (prompt, result) pairs of
         start_session calls whose result row is left out when result is None, then writes one more row; and a new
-        session bbbb, whose first user row holds every call's brief, that runs the final review and writes the record
-        of a run started before both."""
+        session bbbb, whose first user row holds brief, by default every call's brief, that runs the final review and
+        writes the record of a run started before both."""
         started = '2026-11-05T10:00:00Z'
         old = [asst('a1', ts=self.ts())]
         old += self.reviewed('im', 'DONE', sid='aaaa', subagent_type='implementer', description='Implement Task 1')
@@ -1557,7 +1557,7 @@ class HealthCheck(Report):
                 old.append(user([{'type': 'tool_result', 'tool_use_id': f'h{n}', 'content': result}], ts=self.ts()))
         old.append(asst('a3', ts=self.ts()))  # after the handoff: the old session's own row
         self.session(old, project='proj', sid='aaaa')
-        new = [self.briefed('\n'.join(prompt for prompt, _ in calls))]
+        new = [self.briefed('\n'.join(prompt for prompt, _ in calls) if brief is None else brief)]
         new += self.reviewed('fr', 'ok\nFindings: critical=0 important=0 minor=0 unneeded=0 strengths=0', sid='bbbb',
                              subagent_type='final-reviewer', description='Final review')
         new.append(self.record_write('c0ffee01', started=started))
@@ -2083,8 +2083,35 @@ class HealthCheck(Report):
         # the old transcript's implementer dispatch is outside every run
         self.assertIn('unrecorded_session', self.kinds())
 
-    def test_a_start_session_that_started_no_session_joins_no_chain(self):
-        self.handed_off([('Handoff 1: proposed', 'Proposed "x" (task_id: task_1)')])
+    def test_a_proposed_handoff_a_session_started_from_joins_the_chain(self):
+        # on an automated turn the started call errors and the retry only proposes a card; the owner clicks it
+        brief = 'Handoff 1: continue at task 2'
+        self.handed_off([(brief, "Start sessions only on the user's own words to you here."),
+                         (brief, 'Proposed "n" (task_id: task_2e0ed00a). The user sees a card.')], brief=brief)
+        [run] = self.json()['runs']
+        self.assertEqual([d['agent'] for d in run['dispatches']], ['implementer', 'final-reviewer'])
+        self.assertNotIn('unrecorded_session', self.kinds())
+        self.assertEqual(self.by_file('started_by')['bbbb.jsonl']['how'], 'handoff')
+
+    def test_a_card_later_started_in_chat_ties_at_the_real_start(self):
+        # the owner answers in chat instead of clicking, and the same brief is started for real later
+        brief = 'Handoff 1: continue at task 2'
+        self.handed_off([(brief, 'Proposed "n" (task_id: task_1). The user sees a card.'),
+                         (brief, 'Started session "n" (session_id: local_9999, name: n).')], brief=brief)
+        session_a = next(s for s in self.json()['sessions'] if s['file'].endswith('aaaa.jsonl'))
+        # only the row after the real start is the old session's
+        self.assertEqual(session_a['context']['calls'], 1)
+
+    def test_a_refused_handoff_call_joins_no_chain(self):
+        brief = 'Handoff 1: continue at task 2'
+        self.handed_off([(brief, "Start sessions only on the user's own words to you here.")], brief=brief)
+        [run] = self.json()['runs']
+        self.assertEqual([d['agent'] for d in run['dispatches']], ['final-reviewer'])
+        self.assertIn('unrecorded_session', self.kinds())
+
+    def test_a_proposed_handoff_no_session_started_from_joins_no_chain(self):
+        # the card was never clicked: bbbb's brief is another one
+        self.handed_off([('Handoff 1: proposed', 'Proposed "x" (task_id: task_1)')], brief='Handoff 1: something else')
         [run] = self.json()['runs']
         self.assertEqual([d['agent'] for d in run['dispatches']], ['final-reviewer'])
         self.assertIn('unrecorded_session', self.kinds())

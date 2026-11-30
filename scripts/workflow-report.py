@@ -39,11 +39,12 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               dispatches, and for schema 5 records each finding's category and validity, each review step's
               strengths and their number against its report's count line, for schema 8 records a missing
               headline, goal or (plan and Full) spec, for schema 9 plan records with a plan pair its built level, a
-              plan per level and each plan step's plan_effort (plan_pair_incomplete), and for a run whose stage
-              was read on or after the stages by pace day it warns on a main session on Fable where its stage
-              calls for Opus (stage_model_differs), and on a pinned agent's dispatch launched after the lean agent
-              start day a start over START_CAP tokens (agent_start_heavy) or, for an agent of RULES_READERS, no
-              CLAUDE.md read (project_rules_unread);
+              plan per level and each plan step's plan_effort (plan_pair_incomplete), for schema 10 records the
+              implement steps against the launched implementers, warning on each untied one like other steps, and
+              for a run whose stage was read on or after the stages by pace day it warns on a main session on
+              Fable where its stage calls for Opus (stage_model_differs), and on a pinned agent's dispatch launched
+              after the lean agent start day a start over START_CAP tokens (agent_start_heavy) or, for an agent of
+              RULES_READERS, no CLAUDE.md read (project_rules_unread);
               then information lines: the "fixed, not proportionate" counts, archives missing or with another
               Started: time, the runs whose git evidence is unavailable, and over this week's main transcripts the
               inline sweeps and those that went 50 or more calls past the context cap with no handoff
@@ -54,15 +55,16 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               effort, by path and stage), "changes" (the workflow's major changes, each with the day it was installed,
               its title and its PR), "accounts" (each account any transcript row belongs to, oldest first: its
               key, label, newest reading's plan name, whether that reading has a Fable limit, null with no reading,
-              and its first and last row times), "runs" (each record in range as written, its headline, spec and
-              goal, its window and what the window,
+              and its first and last row times), "runs" (each record in range as written, its headline, spec,
+              goal and kit_check_runs, its window and what the window,
               over a handed-off run's whole chain of transcripts, shows: dispatches, skills, refusals, models, tokens
               and cost, advisor, its spend by phase, its main calls' context (with context.handoff_to, the key of the
               session handed off to), tool-result characters by call class and
-              inline and delegated sweeps, its WARN and information lines, later fix commits), "sessions" (each main
-              transcript's rows in range outside its run windows, with their models, advisor, spend by phase, main
-              calls' context, tool-result characters and sweeps, and its start, end and project over the whole
-              transcript, and its slash commands, never split by run windows, by name and time, never their
+              inline and delegated sweeps (counts, and sweep_list in time order), its WARN and information lines,
+              later fix commits), "sessions" (each main transcript's rows in range outside its run windows, with
+              their models, advisor, spend by phase, main calls' context, tool-result characters and sweeps (with
+              sweep_list), and its start, end and project over the whole transcript, and its slash commands, never
+              split by run windows, by name and time, never their
               arguments, and who started it (started_by: the starter's key and started or handoff), its goal (its
               last plain "Goal:" line, else its brief's, else its newest held record's; null for none) and spec (its
               newest held record's, else the record-named spec it last wrote, else its starter's), its context
@@ -72,8 +74,9 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               object with its kind, run or session, step, skill and agent, each session's title, each step's agent
               id, time and end with the dispatch and skill load tied to it, each dispatch's "pair", whether it is a
               pair's second half, and "start_context", its subagent transcript's first nonzero context (null with
-              none), and each finding's category and validity and each review step's strengths. Each
-              run, session, phase, dispatch and tied step carries fable_pct and all_pct, its estimated share of the
+              none), and each finding's category and validity and, under a session "went", that session's key
+              (null unless certain), and each review step's strengths. Each run, session, phase, dispatch and tied
+              step carries fable_pct and all_pct, its estimated share of the
               week's Fable and all-models limits from list-price cost at the weekly rates totals.usage fits;
               totals.weeks and the scoreboard rows carry them summed over their known parts, with pct_unknown, how
               many parts were left out; no sum adds two accounts' points or percentages, so every percentage sum
@@ -119,11 +122,13 @@ import sys
 import tempfile
 
 OUTCOMES = ('fixed', 'applied', 'declined', 'deferred', 'ruled', 'open', 'to_owner', 'not_built')
+DECISIONS = ('kept', 'refused')
 PLAN_LEVELS = ('medium', 'xhigh')
 OFFER_OUTCOMES = ('accepted', 'skipped', 'not_offered', 'updated')
 REQUIRED_OFFERS = ('grill-me',)
 STEP_KINDS = ('plan_simplify', 'plan_review', 'task_review', 'fix_check', 'simplify', 'final_review', 'final_fix_check',
-              'kit_review')
+              'kit_review', 'implement')
+SCORED_KINDS = tuple(kind for kind in STEP_KINDS if kind != 'implement')  # the scoreboard's and the page's rows
 KIT_RESULTS = ('passed', 'failed', 'couldnt_run')
 KIT_RULES = '/docs/kits.md'  # the workflow's installed kits rules file, as the end of a read path
 PLAN_TASK = re.compile(r'^### Task (\d+)')
@@ -206,7 +211,7 @@ def category_list():
             'areas': [{'area': area, 'steps': list(kinds), 'list': CATEGORIES[key]} for area, kinds, key in AREAS]}
 
 SCHEMA = {
-    'schema': 'int, record format: 9; a record without it is 1',
+    'schema': 'int, record format: 10; a record without it is 1',
     'date': 'ISO 8601 time the run finished',
     'started': 'ISO 8601 time the session named the run\'s path and stage, in its first message',
     'project': 'absolute path of the project',
@@ -234,7 +239,8 @@ SCHEMA = {
     'all_end': 'int, weekly all-model percentage at end',
     'tasks': 'int',
     'fix_rounds': 'int',
-    'stops': 'int, stops for the owner',
+    'stops': 'int, stops for the owner; the steps marked "stop" say where (schema 10), and a stop with no step that '
+             'triggered it stays unmarked, so stops may exceed the marked steps',
     'final_findings': '{"critical": N, "important": N, "minor": N, "unneeded": N} from the final review',
     'simplify': '{"ran": "agents"|"inline"|"no", "applied": N, "skipped": N}: how simplify ran ("inline" only under '
                 'about 100 changed lines) and its fixes',
@@ -248,7 +254,12 @@ SCHEMA = {
              'step\'s dispatch, which names its subagent transcript (every kind but simplify; schema 4), "kit": the '
              'kit\'s name, on a kit_review step and on a fix-check that kit-reviewer ran (schema 6), "plan_effort": '
              '"medium"|"xhigh", on each plan_simplify and plan_review step of a record carrying plan_pair, the plan it '
-             'checked (schema 9), "counts": '
+             'checked (schema 9), "rounds": [N, ...] on an implement step, every round it worked in order: its '
+             'launch round, then each round it was resumed for (schema 10), "stop": true on the step at which the run '
+             'stopped for the owner, absent on every other step: after round 3, the fix-check or review step that '
+             'left a finding open; for checks that kept failing, the implement step whose checks failed (its last "rounds" '
+             'entry is the stop\'s round); for a wave merge an implementer could not finish, that implement step; a '
+             'stop with no such step stays unmarked (schema 10), "counts": '
              '{keys of the step\'s count line: reviews critical, important, minor, plus unneeded for the final review; '
              'plan_simplify cuts, flags; plan_review findings; fix-checks fixed, not_proportionate, open; simplify '
              'applied, skipped; kit_review critical, important, minor}, "findings" (every step but fix-checks): [{"id": "F7", '
@@ -262,9 +273,17 @@ SCHEMA = {
              'area list in "category_list", the reviewer\'s, "validity": "valid"|"invalid"|"unclear", the '
              'session\'s, by the definitions in "category_list" (schema 5), "label": the kit\'s own name for the rule, on '
              'a kit_review finding (schema 6), "verdicts": the fix-checker verdicts on the finding in order, one '
-             'per fix-check that gave it one; all findings\' verdicts add up to the fix-check steps\' counts}], '
+             'per fix-check that gave it one; all findings\' verdicts add up to the fix-check steps\' counts, "went": '
+             '{"issue": "owner/repo#N"} or {"session": "local_<id>"}, on a deferred or to_owner finding whose '
+             'destination the ledger names, absent when unknown (schema 10), "decision": '
+             + '|'.join(f'"{d}"' for d in DECISIONS) + ', on a to_owner finding once the owner has said, absent '
+             'otherwise (schema 10)}], '
              '"strengths" (plan_simplify, plan_review, task_review and final_review; schema 5): [{"category", '
-             '"summary"}], [] for none; "counts" never holds "strengths"}',
+             '"summary"}], [] for none; "counts" never holds "strengths"; an "implement" step (schema 10), one per '
+             'implementer Agent call in launch order (a resume is no new step), carries "task", or "wave" in its place '
+             'for a wave\'s fix-round implementer, or neither for the final review\'s fix wave, "round": the round it '
+             'was launched in, 0 the build and 1 to 3 the fix rounds (absent for a wave merge or the final fix wave), '
+             '"rounds", "agent", "model", "effort" and "agent_id", and no counts ({}), findings or strengths}',
     'waves': 'list of {"wave": "A", "tasks": [N, ...], "conflicts": N}, one per wave in order; absent on a run with no '
              'waves. tasks still counts plan tasks, fix_rounds includes the waves\' rounds and stops counts a wave stop',
     'kits': 'list of {"name", "version", "tasks": [N, ...] the tasks marked with the kit, [] on a Small run where the kit '
@@ -273,6 +292,13 @@ SCHEMA = {
     'kit_checks': 'list of {"kit", "task": N (absent on a Small run), "result": '
                   + '|'.join(f'"{r}"' for r in KIT_RESULTS) + '}, each kit task\'s last check result; "couldnt_run" '
                   'is a task left "kit not verified" (schema 6)',
+    'kit_check_runs': 'list of {"kit", "task": N (absent on a Small run), "attempt": N (1 for the first run of that '
+                      'kit\'s checks on that task, counting up), "result": '
+                      + '|'.join(f'"{r}"' for r in KIT_RESULTS) + ', "base_also": true (only on a failed attempt '
+                      'whose every failure the task\'s base also has)}, in the order the checks ran; the retry after '
+                      'a couldnt_run and the Full path\'s catch-up run are attempts of their own, the base re-run is '
+                      'not; a task\'s last attempt agrees with its kit_checks entry, a failed attempt with base_also '
+                      'agreeing with passed; absent on a run with no kit (schema 10)',
     'offers': 'list of {"skill", "outcome": ' + '|'.join(f'"{o}"' for o in OFFER_OUTCOMES)
               + ', "reason" (required for not_offered)}, one per offer answered before the record is written; plan '
               'records carry ' + ' and '.join(REQUIRED_OFFERS) + '. Schema 3; absent on older records',
@@ -345,7 +371,9 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-11-23', 'Lean handoff; design and plan seats at medium effort', 'claude-workflow#67'),
            ('2026-11-28', 'A quota handoff to another account', 'claude-workflow#70'),
            ('2026-11-29', 'Lean agent start: tool lists, no CLAUDE.md at start, project rules read first',
-            'claude-workflow#72'))
+            'claude-workflow#72'),
+           ('2026-11-30', 'Build steps, stops, finding destinations and kit check attempts in the record',
+            'claude-workflow#73'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -415,6 +443,8 @@ HANDOFF_MARKER = re.compile(r'^Handoff \d+:')
 LEDGER_HANDOFF = re.compile(r'^(?:[-*] )?(Handoff \d+):', re.M)
 # A start_session result that names the session it started or the task card it proposed.
 STARTED_OR_PROPOSED = re.compile(r'session_id: local_|task_id: task_')
+# The session id a start_session result names.
+SESSION_ID = re.compile(r'session_id: (local_[\w-]+)')
 # The context cap in claude-md/agentic-workflow.md's **Context cap** bullet, and what a handoff offer is and how far
 # it moves the next one's threshold, copied in hooks/remind-context-cap.py: keep them the same.
 CONTEXT_CAP = 300_000
@@ -551,7 +581,7 @@ RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
 # Each stage table with its install day, oldest first; the first has none.
 STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED), (PLAN_EFFORT_FROM, RECOMMENDED))
 JSON_VERSION = 1
-CACHE_VERSION = 19
+CACHE_VERSION = 20
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
 GRIDS = {}  # account key -> (timestamps, minute resets) of its readings whose reset parses; report_data sets it first
@@ -724,7 +754,7 @@ class Transcripts:
         self.contexts = []  # (timestamp, context_tokens) of each counted message of a main transcript, in file order
         self.start_context = None  # the first nonzero context of a counted message, None when none had one
         self.tool_results = dict.fromkeys(TOOL_CLASSES, 0)  # main transcript tool results' characters, by call class
-        self.calls = []  # (class, file) of each main transcript tool call, in file order
+        self.calls = []  # (class, file, timestamp) of each main transcript tool call, in file order
         self.call_class = {}  # a main transcript tool call's id -> its class
         self.typed = 0
         self.ask_user = 0
@@ -838,7 +868,7 @@ class Transcripts:
             elif btype == 'advisor_tool_result':
                 self.advisor_result(block)
             elif btype == 'tool_use' and main:
-                self.main_tool_use(block)
+                self.main_tool_use(block, field(row, 'timestamp', str, None))
         _, advisor = split_iterations(msg)
         effort = row.get('effort')
         if isinstance(effort, str):
@@ -966,7 +996,7 @@ class Transcripts:
                 code = str(c['error_code'])
                 self.failed[code] = self.failed.get(code, 0) + 1
 
-    def main_tool_use(self, block):
+    def main_tool_use(self, block, timestamp):
         tid = block.get('id')
         if tid:
             if tid in self.tool_ids:
@@ -974,7 +1004,7 @@ class Transcripts:
             self.tool_ids.add(tid)
             self.call_class[tid] = block['cls']
         self.main_calls += 1
-        self.calls.append((block['cls'], block['file']))
+        self.calls.append((block['cls'], block['file'], timestamp))
         name = block.get('name')
         inp = field(block, 'input', dict, {})
         if name == 'AskUserQuestion':
@@ -1310,22 +1340,29 @@ def cap_slips(contexts, events):
     return slips
 
 
-def sweep_counts(calls, events, launched):
-    """A unit's sweeps: inline, the runs of SWEEP_READS or more consecutive read calls, calls as Transcripts.calls
-    holds them, ended by the next call of another class or the end, but not by an edit of one of the run's files; and
-    delegated, its Agent dispatches to a sweeper or Explore agent among the launched ids. events are the main
-    transcripts' own."""
-    inline, files = 0, []
-    for cls, file in calls + [(None, None)]:
+def sweeps(calls, events, launched):
+    """A unit's sweeps, in time order: inline, each run of SWEEP_READS or more consecutive read calls, calls as
+    Transcripts.calls holds them, ended by the next call of another class or the end, but not by an edit of one of the
+    run's files, timed by its first read; and delegated, each of its Agent dispatches to a sweeper or Explore agent
+    among the launched ids, launched as {launched id: its agent id}. events are the main transcripts' own."""
+    found, run = [], []
+    for cls, file, timestamp in calls + [(None, None, None)]:
         if cls == 'read':
-            files.append(file)
+            run.append((file, timestamp))
             continue
-        if len(files) >= SWEEP_READS and not (cls == 'edit' and file is not None and file in files):
-            inline += 1
-        files = []
-    delegated = sum(1 for _, kind, value in events if kind == 'agent' and value[0] in launched
-                    and value[1].get('subagent_type') in ('sweeper', 'Explore'))
-    return {'inline': inline, 'delegated': delegated}
+        files = [f for f, _ in run]
+        if len(run) >= SWEEP_READS and not (cls == 'edit' and file is not None and file in files):
+            found.append({'kind': 'inline', 'time': run[0][1], 'files': files})
+        run = []
+    found += [{'kind': 'delegated', 'time': timestamp, 'agent_id': launched[value[0]],
+               'description': value[1].get('description')} for timestamp, kind, value in events
+              if kind == 'agent' and value[0] in launched and value[1].get('subagent_type') in ('sweeper', 'Explore')]
+    return sorted(found, key=lambda sweep: sweep['time'] or '')
+
+
+def sweep_counts(found):
+    """The inline and delegated counts of found, a sweeps list."""
+    return {kind: sum(1 for sweep in found if sweep['kind'] == kind) for kind in SWEEP_KINDS}
 
 
 def unit_advisor(tr):
@@ -1443,6 +1480,12 @@ def off_list_category(obj, ids):
     return value if value and value not in ids else None
 
 
+def read_went(finding):
+    """A finding's went when it is a dict whose one key is issue or session, holding a string, else None."""
+    went = field(finding, 'went', dict, {})
+    return dict(went) if len(went) == 1 and any(isinstance(went.get(k), str) for k in ('issue', 'session')) else None
+
+
 def read_steps(rec):
     """The record's steps, cleaned: a step that isn't a dict of a known kind is dropped, other bad values read as
     absent."""
@@ -1465,14 +1508,20 @@ def read_steps(rec):
                      'kind': field(f, 'kind', str, None), 'summary': field(f, 'summary', str, None),
                      'outcome': f.get('outcome') if f.get('outcome') in OUTCOMES else None,
                      'reason': field(f, 'reason', str, None), 'closed_round': field(f, 'closed_round', int, None),
-                     'verdicts': [v for v in field(f, 'verdicts', list, []) if isinstance(v, str)]}
+                     'verdicts': [v for v in field(f, 'verdicts', list, []) if isinstance(v, str)],
+                     'went': read_went(f),
+                     'decision': f.get('decision') if f.get('decision') in DECISIONS else None}
                     for f in field(step, 'findings', list, []) if isinstance(f, dict)]
+        rounds = field(step, 'rounds', list, None)
         steps.append({'step': step['step'], 'task': field(step, 'task', int, None),
                       'wave': field(step, 'wave', str, None), 'kit': field(step, 'kit', str, None),
                       'round': field(step, 'round', int, None), 'agent': field(step, 'agent', str, None),
                       'model': field(step, 'model', str, None), 'effort': field(step, 'effort', str, None),
                       'agent_id': field(step, 'agent_id', str, None),
                       'plan_effort': step.get('plan_effort') if step.get('plan_effort') in PLAN_LEVELS else None,
+                      'rounds': (None if rounds is None else
+                                 [r for r in rounds if isinstance(r, int) and not isinstance(r, bool)]),
+                      'stop': step.get('stop') is True,
                       'counts': {k: num(v) for k, v in field(step, 'counts', dict, {}).items()},
                       'strengths': strengths, 'findings': findings})
     return steps
@@ -1513,6 +1562,16 @@ def read_kit_checks(rec):
     return [{'kit': c['kit'], 'task': field(c, 'task', int, None), 'result': c['result']}
             for c in field(rec, 'kit_checks', list, [])
             if isinstance(c, dict) and isinstance(c.get('kit'), str) and c.get('result') in KIT_RESULTS]
+
+
+def read_kit_check_runs(rec):
+    """The record's kit check attempts, cleaned: an entry that isn't a dict with a string kit, an int attempt of at
+    least 1 and a known result is dropped, a bad task reads as absent and base_also is True only for true."""
+    return [{'kit': c['kit'], 'task': field(c, 'task', int, None), 'attempt': c['attempt'], 'result': c['result'],
+             'base_also': c.get('base_also') is True}
+            for c in field(rec, 'kit_check_runs', list, [])
+            if isinstance(c, dict) and isinstance(c.get('kit'), str) and field(c, 'attempt', int, 0) >= 1
+            and c.get('result') in KIT_RESULTS]
 
 
 def read_offers(rec):
@@ -1570,6 +1629,7 @@ def read_runs(log, stats, backfill):
         rec['waves'] = read_waves(rec)
         rec['kits'] = read_kits(rec)
         rec['kit_checks'] = read_kit_checks(rec)
+        rec['kit_check_runs'] = read_kit_check_runs(rec)
         rec['offers'] = read_offers(rec)
         rec['categories'] = field(rec, 'categories', int, None)
         rec['advisor'] = rec.get('advisor') is True
@@ -1767,7 +1827,7 @@ def result_text(block):
 def transcript_events(path):
     """scan_events(path) through the parse cache, with its events as tuples again."""
     events, launched, startup = cached(path, 'events', lambda: scan_events(path))
-    return [(t, k, tuple(v) if k == 'agent' else v) for t, k, v in events], launched, startup
+    return [(t, k, tuple(v) if k in ('agent', 'session') else v) for t, k, v in events], launched, startup
 
 
 def scan_events(path):
@@ -1783,7 +1843,8 @@ def scan_events(path):
     text) for a custom-title row, ('start', prompt) for an own_row START_SESSION call with a prompt, whatever its
     result, ('handoff', brief) at the time of any START_SESSION call whose brief starts with HANDOFF_MARKER, a fork's
     copied one included, added when its result names a session or a proposed task card (a card is the handoff made,
-    as the hook counts it, though it ties a successor only once a session starts from it),
+    as the hook counts it, though it ties a successor only once a session starts from it), ('session', (id, prompt))
+    at the time of an own_row START_SESSION call with a prompt whose result names the session id,
     ('handoff', f'ledger:{label}:{target}') for the first own_row Bash, Edit or Write call that added_handoffs gives
     label for, target its file_path, or for Bash its command through expand_home, ('compact', None) for a compaction's
     summary row,
@@ -1795,8 +1856,8 @@ def scan_events(path):
     Only lines holding one of HEALTH_NEEDLES are parsed, plus the result lines of calls still waiting for one.
     """
     events, launched, startup, timestamp = [], {}, False, ''
-    pending = {}  # tool_use id -> its bytes, for Agent dispatches and handoff calls with no result yet
-    handoffs = {}  # tool_use id -> its call's timestamp and brief, for the handoff calls among pending
+    pending = {}  # tool_use id -> its bytes, for Agent dispatches and start_session calls with no result yet
+    start_calls = {}  # tool_use id -> its call's timestamp, brief and own_row, for the start_session calls among pending
     ledgered, home = set(), os.path.expanduser('~')  # the ledger handoff labels already written
     try:
         f = open(path, 'rb')
@@ -1867,9 +1928,9 @@ def scan_events(path):
                             prompt = field(inp, 'prompt', str, '')
                             if prompt and own:
                                 events.append((timestamp, 'start', prompt))
-                            if isinstance(block.get('id'), str) and HANDOFF_MARKER.match(prompt):
+                            if isinstance(block.get('id'), str) and (HANDOFF_MARKER.match(prompt) or prompt and own):
                                 pending[block['id']] = block['id'].encode()
-                                handoffs[block['id']] = (timestamp, prompt)
+                                start_calls[block['id']] = (timestamp, prompt, own)
                         elif block.get('name') == 'Bash' and RUN_LOG in str(inp.get('command')):
                             events.append((timestamp, 'write', inp['command']))
                         elif (block.get('name') in ('Write', 'Edit') and isinstance(inp.get('file_path'), str)
@@ -1883,15 +1944,19 @@ def scan_events(path):
                                    if isinstance(c, dict)):
                                 events.append((timestamp, 'offer', None))
                 elif kind == 'user' and isinstance(content, list):
-                    launched.update(launched_ids(row, pending.keys() - handoffs.keys()))
+                    launched.update(launched_ids(row, pending.keys() - start_calls.keys()))
                     for block in content:
                         if block.get('type') != 'tool_result':
                             continue
-                        if block.get('tool_use_id') in handoffs:
+                        if block.get('tool_use_id') in start_calls:
                             pending.pop(block['tool_use_id'])
-                            called, brief = handoffs.pop(block['tool_use_id'])
-                            if STARTED_OR_PROPOSED.search(result_text(block)):
+                            called, brief, own = start_calls.pop(block['tool_use_id'])
+                            text = result_text(block)
+                            if HANDOFF_MARKER.match(brief) and STARTED_OR_PROPOSED.search(text):
                                 events.append((called, 'handoff', brief))
+                            session = SESSION_ID.search(text) if own else None
+                            if session:
+                                events.append((called, 'session', (session.group(1), brief)))
                             continue
                         # Only an Agent call's own error says its agent type was not found or the guard refused it.
                         dispatch = pending.pop(block.get('tool_use_id'), None)
@@ -2090,6 +2155,29 @@ def starter_map(projects_root):
                for successor, (path, _, brief) in briefed_map(projects_root, 'start').items()}}
 
 
+@functools.lru_cache(maxsize=None)
+def started_sessions(projects_root):
+    """{session id: (calling path, started path)} for each own start_session call whose result names the session id
+    and whose brief briefed_map ties, at its time, to the transcript it started; an id is left out when its calls tie
+    to more than one started transcript, together or apart."""
+    started = {}
+    for successor, tie in briefed_map(projects_root, 'start').items():
+        started.setdefault(tie, set()).add(successor)
+    found = {}
+    for path in main_transcripts(projects_root):
+        for timestamp, kind, value in transcript_events(path)[0]:
+            if kind == 'session' and (path, timestamp, value[1]) in started:
+                found.setdefault(value[0], set()).update((path, s) for s in started[path, timestamp, value[1]])
+    return {sid: pairs.pop() for sid, pairs in found.items() if len(pairs) == 1}
+
+
+def went_keys(steps, keys):
+    """steps with each finding's session went given its key, keys' value for its session, else None."""
+    return [dict(s, findings=[dict(f, went=dict(f['went'], key=keys.get(f['went']['session'])))
+                              if f['went'] and 'session' in f['went'] else f for f in s['findings']])
+            for s in steps]
+
+
 def handoff_to(paths, context):
     """context with handoff_to, the unit_key of the session handoff_map ties from one of paths, the unit's main
     transcripts, at the earliest time at or after its handoff, else None; None when context is None."""
@@ -2256,19 +2344,35 @@ def span_reports(path, start, end):
     the span, in order; the path and report are None when its subagent transcript isn't there. The agent id is the
     launch's own, else the subagent transcript's agent-<id>.jsonl name, else None."""
     events, launched = span_events(path, start, end)
-    files = {}
-    for p in (sub for main, _ in chain_paths(path) for sub in subagent_transcripts(main)):
-        tid = subagent_meta(p).get('toolUseId')
-        if isinstance(tid, str):
-            files[tid] = p
+    files = subagent_files([main for main, _ in chain_paths(path)])
+    ids = agent_ids(launched, files)
     reports = []
     for time, kind, value in events:
         if kind == 'agent' and value[0] in launched:
             sub = files.get(value[0])
-            name = os.path.basename(sub) if sub else ''
-            agent_id = launched[value[0]] or (name[len('agent-'):-len('.jsonl')] if name.startswith('agent-') else None)
-            reports.append((value[1], sub, review_report(sub) if sub else None, time, agent_id, value[0]))
+            reports.append((value[1], sub, review_report(sub) if sub else None, time, ids[value[0]], value[0]))
     return reports
+
+
+def subagent_files(mains):
+    """{launch id: subagent transcript path} for the subagent transcripts of the main transcripts mains, by the
+    toolUseId of their .meta.json."""
+    files = {}
+    for p in (sub for main in mains for sub in subagent_transcripts(main)):
+        tid = subagent_meta(p).get('toolUseId')
+        if isinstance(tid, str):
+            files[tid] = p
+    return files
+
+
+def agent_ids(launched, files):
+    """{launched id: its agent id}: the launch's own, else its subagent transcript's agent-<id>.jsonl name, the
+    transcript as files gives it, else None."""
+    ids = {}
+    for tid, agent_id in launched.items():
+        name = os.path.basename(files[tid]) if tid in files else ''
+        ids[tid] = agent_id or (name[len('agent-'):-len('.jsonl')] if name.startswith('agent-') else None)
+    return ids
 
 
 @functools.lru_cache(maxsize=None)
@@ -2316,7 +2420,19 @@ def step_kind(tool_input, after_final):
         return 'task_review'
     if tool_input.get('subagent_type') == 'fix-checker':
         return 'final_fix_check' if after_final else 'fix_check'
+    if field(tool_input, 'subagent_type', str, '').startswith('implementer'):
+        return 'implement'
     return None
+
+
+def article(word):
+    """word after its indefinite article."""
+    return f"{'an' if word[0] in 'aeiou' else 'a'} {word}"
+
+
+def old_kind(run, d):
+    """A dispatch's kind as the run's record reads it: an implementer is no step kind before schema 10."""
+    return None if d['kind'] == 'implement' and run['schema'] < 10 else d['kind']
 
 
 def step_ties(run, dispatches):
@@ -2352,7 +2468,7 @@ def dispatch_steps(run, dispatches):
     """The step each dispatch's warnings name, by dispatch index: the record step ties_by_id ties it to, else its kind
     alone, else None for a dispatch of no step kind."""
     tied = {j: run['steps'][i] for i, j in ties_by_id(run, dispatches).items()}
-    return [tied.get(j) or ({'step': d['kind']} if d['kind'] else None) for j, d in enumerate(dispatches)]
+    return [tied.get(j) or ({'step': kind} if (kind := old_kind(run, d)) else None) for j, d in enumerate(dispatches)]
 
 
 def tie_steps(run, dispatches):
@@ -2575,12 +2691,13 @@ def texts(warnings):
 def check_steps(run, dispatches, events, pins):
     """Problems in a schema 2 record's steps against its window's events and its span_dispatches."""
     steps = {kind: [s for s in run['steps'] if s['step'] == kind] for kind in STEP_KINDS}
-    launched = {kind: [d for d in dispatches if d['kind'] == kind and not d['pair']] for kind in STEP_KINDS}
+    launched = {kind: [d for d in dispatches if old_kind(run, d) == kind and not d['pair']] for kind in STEP_KINDS}
     launched['simplify'] = [e for e in events if e[1] == 'simplify']
     problems = [problem('step_count_differs',
                         f'record has {len(steps[kind])} {kind} steps, transcript launched {len(launched[kind])}',
                         step={'step': kind})
-                for kind in STEP_KINDS if len(steps[kind]) != len(launched[kind])]
+                for kind in STEP_KINDS
+                if len(steps[kind]) != len(launched[kind])]
     nth = [sum(s['step'] == step['step'] for s in run['steps'][:i + 1]) for i, step in enumerate(run['steps'])]
     tied = ties_by_id(run, dispatches)
     if run['schema'] >= 4:
@@ -2604,7 +2721,8 @@ def check_steps(run, dispatches, events, pins):
                                         step=step))
             else:
                 problems.append(problem('step_agent_mismatch', f"{kind} step {nth[i]}'s agent id {agent_id} belongs "
-                                        f"to a {dispatches[j]['kind'] or 'non-step'} dispatch", step=step,
+                                        f"to {article(old_kind(run, dispatches[j]) or 'non-step')} dispatch",
+                                        step=step,
                                         agent=dispatches[j]['inp'].get('subagent_type')))
     # A schema 4 step is checked against the dispatch ties_by_id gives it, an older one, the n-th step of a kind,
     # against the n-th launched dispatch of that kind.
@@ -2785,7 +2903,7 @@ def check_kits(run, path, end, dispatches):
     if not any(p.endswith(KIT_RULES) for p in main_reads):
         problems.append(problem('kit_rules_unread', 'a kit ran but the kits rules file was never read'))
     subs = [d['sub'] for d in dispatches
-            if field(d['inp'], 'subagent_type', str, '').startswith('implementer') and d['sub'] is not None]
+            if d['kind'] == 'implement' and d['sub'] is not None]
     if field(run, 'path', str, None) == 'full' and not subs:
         return problems
     read = {os.path.normpath(p) for p in main_reads + [p for sub in subs for _, p in read_calls(sub)]}
@@ -3038,7 +3156,7 @@ def context_info(projects_root, now):
             continue
         tr = usage_of([path], [], None, now, {'skipped': 0}, shared=seen)
         events = [e for e in transcript_events(path)[0] if in_window(e[0], None, stamp(now))]
-        inline += sweep_counts(tr.calls, events, ())['inline']
+        inline += sweep_counts(sweeps(tr.calls, events, {}))['inline']
         context = context_facts(tr.contexts, events)
         over += context is not None and context['calls_over_cap'] >= OVER_CAP_CALLS and context['handoff'] is None
     return ([f'inline sweeps: {inline}'] if inline else []) + (
@@ -3367,7 +3485,7 @@ def unit_phases(path, start, end, unit_path, run_ends=(), chained=True):
     of path's chain_paths, each up to its cutoff (a session reads its own transcript only, unchained): a skill load
     named in SKILL_PHASES, a simplify call, which starts the simplify span, and a launched final review or a run
     window's end, which ends it. A subagent transcript takes its dispatch's step kind, else its agent's phase in
-    AGENT_PHASES, else implement for an implementer, else the main session's phase at its launch; one that no
+    AGENT_PHASES, else implement for a general-purpose implementer, else the main session's phase at its launch; one that no
     dispatch in the window launched is unattributed.
     """
     chain = chain_windows(path, end) if chained else [(path, end)]
@@ -3408,7 +3526,8 @@ def unit_phases(path, start, end, unit_path, run_ends=(), chained=True):
             subs = {}
             for d in span_dispatches(path, start, end):
                 if d['sub']:
-                    # Final reviews already have a kind, so is_workflow_agent picks out the implementers here.
+                    # Named implementers and final reviews have a kind; is_workflow_agent picks out the
+                    # general-purpose implementers here.
                     subs[d['sub']] = (d['kind'] or AGENT_PHASES.get(d['inp'].get('subagent_type'))
                                       or ('implement' if is_workflow_agent(d['inp']) else main_phase(d['time'])))
         return subs.get(transcript, 'unattributed')
@@ -3427,7 +3546,8 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
              'steps': [dict(s, time=None, end=None, **pct_entry(None)) for s in r['steps']],
              'final_findings': r['final_findings'],
              'simplify': r['simplify'], 'waves': r['waves'], 'kits': r['kits'],
-             'kit_checks': r['kit_checks'], 'offers': r['offers'], 'categories': r['categories'],
+             'kit_checks': r['kit_checks'], 'kit_check_runs': r['kit_check_runs'], 'offers': r['offers'],
+             'categories': r['categories'],
              'headline': r['headline'], 'spec': r['spec'], 'goal': r['goal'],
              'minutes': (r['_time'] - r['_started']).total_seconds() / 60 if known else None,
              'window': None if span is None else dict(zip(('transcript', 'start', 'end'), span)),
@@ -3437,13 +3557,16 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
              'key': unit_key('|'.join(field(r, k, str, '') for k in ('date', 'project', 'branch')))}
     entry.update(dict.fromkeys(('dispatches', 'skills', 'missing_skills', 'refusals', 'models', 'accounts', 'phases',
                                 'efforts', 'advisor', 'notes', 'main', 'title', 'context', 'tool_results', 'sweeps',
-                                *LIMITS)), pct_by_account=[])
+                                'sweep_list', *LIMITS)), pct_by_account=[])
     if span is None:
-        entry.update(record_points(r, original))
+        entry.update(record_points(r, original), steps=went_keys(entry['steps'], {}))
         return entry
     path, start, end = span
     chain = chain_windows(path, end)
     mains = [p for p, _ in chain]
+    projects_root = os.path.dirname(os.path.dirname(path))
+    entry['steps'] = went_keys(entry['steps'], {sid: unit_key(started) for sid, (caller, started)
+                                                in started_sessions(projects_root).items() if caller in mains})
     # The main transcripts are read first, oldest first, so their model and effort are known before the subagents are
     # added. Each file is read with its own main transcript's keep.
     tr = Transcripts(None, None, shared=seen, phase_of=unit_phases(path, start, end, field(r, 'path', str, None)))
@@ -3498,6 +3621,7 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
         entry.update(fable_points=None, all_points=None, points_by_account=window_points(readings, tr.accounts))
     else:
         entry.update(record_points(r, next(iter(tr.accounts), original)))
+    found = sweeps(tr.calls, own_events, {call: aid for *_, aid, call in span_reports(*span)})
     entry.update(dispatches=dispatches, skills=skills,
                  missing_skills=missing, refusals=refusal_counts(events), models=tr.models, accounts=list(tr.accounts),
                  phases=tr.phase_list(),
@@ -3505,7 +3629,7 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
                  **unit_pct(tr.models, tr.advisor_pct),
                  main={'model': model, 'effort': effort}, title=transcript_title(path),
                  context=handoff_to(mains, context_facts(tr.contexts, own_events)), tool_results=tr.tool_results,
-                 sweeps=sweep_counts(tr.calls, own_events, span_events(*span)[1]))
+                 sweeps=sweep_counts(found), sweep_list=found)
     return entry
 
 
@@ -3513,10 +3637,10 @@ def scoreboard(runs, entries, sessions, advisor, usage):
     """One row per step kind and per rule, from the runs, their entries, the session entries, the advisor_facts and the
     totals.usage rows usage. A schema 1 record adds its final review and simplify, without outcomes."""
     board = {kind: {'ran': 0, 'found': 0, 'counts': {}, 'outcomes': {}, 'tokens': {label: 0 for label, _ in TOKENS},
-                    'cost': 0.0} for kind in STEP_KINDS}
+                    'cost': 0.0} for kind in SCORED_KINDS}
     # simplify's agents are no step kind, so no dispatch tells its spend.
     board['simplify'].update(tokens=None, cost=None, **dict.fromkeys((*LIMITS, 'pct_unknown')), pct_by_account=[])
-    dispatches = {kind: [] for kind in STEP_KINDS}
+    dispatches = {kind: [] for kind in SCORED_KINDS}
 
     def add(kind, counts):
         row = board[kind]
@@ -3527,6 +3651,8 @@ def scoreboard(runs, entries, sessions, advisor, usage):
 
     for r, entry in zip(runs, entries):
         for step in r['steps']:
+            if step['step'] not in SCORED_KINDS:
+                continue
             add(step['step'], step['counts'])
             outcomes = board[step['step']]['outcomes']
             for finding in step['findings']:
@@ -3546,7 +3672,7 @@ def scoreboard(runs, entries, sessions, advisor, usage):
                 row['cost'] += dollars
                 for label, n in tokens.items():
                     row['tokens'][label] += n
-    for kind in STEP_KINDS:
+    for kind in SCORED_KINDS:
         if kind != 'simplify':
             board[kind].update(pct_total(dispatches[kind], usage))
     tot = group_totals(runs)
@@ -3561,7 +3687,8 @@ def scoreboard(runs, entries, sessions, advisor, usage):
                  'cost': advisor['cost'],
                  'share': share_pct(advisor['cost'], sum(week['fable'] for week in advisor['weeks']))},
         startup={'with': sum(s['startup'] for s in sessions), 'without': sum(not s['startup'] for s in sessions)},
-        fix_round_cap={'runs': sum(1 for r in runs if any(step['round'] == 3 for step in r['steps'])),
+        fix_round_cap={'runs': sum(1 for r in runs
+                                   if any(step['round'] == 3 for step in r['steps'] if step['step'] in SCORED_KINDS)),
                        'ruled': sum(1 for r in runs for step in r['steps'] for finding in step['findings']
                                     if finding['outcome'] == 'ruled')},
         stop_rule={'stops': tot['stops']})
@@ -4082,6 +4209,7 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
         own_events = [e for e in main_events if keep(e[0])]
         whole = file_usage(path)
         starter = starter_map(projects_root).get(path)
+        found = sweeps(tr_session.calls, own_events, agent_ids(transcript_events(path)[1], subagent_files([path])))
         sessions.append({'file': path, 'start': whole['first'], 'end': whole['last'], 'project': whole['cwd'],
                          'commands': [{'name': v, 'time': t} for t, k, v in main_events
                                       if k == 'command' and held(path, (t, k, v))],
@@ -4094,7 +4222,7 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
                          'refusals': refusal_counts(rest),
                          'context': handoff_to([path], context_facts(tr_session.contexts, own_events)),
                          'tool_results': tr_session.tool_results,
-                         'sweeps': sweep_counts(tr_session.calls, own_events, transcript_events(path)[1]),
+                         'sweeps': sweep_counts(found), 'sweep_list': found,
                          'startup': transcript_events(path)[2], 'warns': texts(own), 'warnings': own,
                          'title': transcript_title(path), 'key': unit_key(path),
                          'started_by': None if starter is None else {'key': unit_key(starter[0]), 'how': starter[1]},
@@ -4268,7 +4396,8 @@ def run_steps(run):
         return 'wave ' + s['wave'] if s['wave'] else s['task']
 
     steps = table(head, [(s['step'].replace('_', ' '), where(s), s['round'],
-                          s['agent'], s['model'], s['effort'], pairs(s['counts'])) for s in run['steps']])
+                          s['agent'], s['model'], s['effort'], pairs(s['counts'])) for s in run['steps']
+                         if s['step'] in SCORED_KINDS])
     findings = [(s['step'].replace('_', ' '), f['id'], f['severity'] or f['kind'], f['category'], f['summary'],
                  f['outcome'], f['validity'], f['reason']) for s in run['steps'] for f in s['findings']]
     parts = [steps, table(('step', 'finding', 'severity or kind', 'category', 'summary', 'outcome', 'validity',
@@ -4301,7 +4430,7 @@ def render_html(data):
               f"WARN lines: {len(totals['health']['warns'])}.</p>")
 
     rules = []
-    for kind in STEP_KINDS:
+    for kind in SCORED_KINDS:
         row, out = board[kind], board[kind]['outcomes']
         rules.append((kind.replace('_', ' '), row['ran'], row['found'], pairs(row['counts']),
                       out.get('fixed', 0) + out.get('applied', 0), out.get('declined', 0), out.get('deferred', 0),

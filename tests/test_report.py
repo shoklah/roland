@@ -663,8 +663,8 @@ class Report(unittest.TestCase):
         schema = json.loads(self.run_report('--schema'))
         self.assertLessEqual(set(run_record()), set(schema))
         self.assertEqual(sorted(set(schema) - set(run_record())),
-                         ['archive', 'categories', 'category_list', 'goal', 'headline', 'kit_checks', 'kits', 'offers',
-                          'plan', 'plan_pair', 'schema', 'spec', 'started', 'steps', 'waves'])
+                         ['archive', 'categories', 'category_list', 'goal', 'headline', 'kit_check_runs', 'kit_checks',
+                          'kits', 'offers', 'plan', 'plan_pair', 'schema', 'spec', 'started', 'steps', 'waves'])
 
     def test_schema_lists_the_schema_2_fields_and_outcomes(self):
         schema = json.loads(self.run_report('--schema'))
@@ -699,7 +699,7 @@ class Report(unittest.TestCase):
     def test_schema_4_steps_carry_the_agent_id(self):
         out = self.run_report('--schema')
         schema = json.loads(out)
-        self.assertEqual(schema['schema'], 'int, record format: 9; a record without it is 1')
+        self.assertEqual(schema['schema'], 'int, record format: 10; a record without it is 1')
         self.assertIn('"agent_id"', schema['steps'])
         self.assertIn('every kind but simplify', schema['steps'])
 
@@ -2084,6 +2084,36 @@ class HealthCheck(Report):
         # the old transcript's implementer dispatch is outside every run
         self.assertIn('unrecorded_session', self.kinds())
 
+    def test_a_findings_session_destination_carries_the_started_sessions_key(self):
+        rows = self.handoff('Fix the leak', result='(session_id: local_abc, name: n)')
+        rows += self.handoff('Fix the race', result='Start sessions only on the user\'s own words to you here.')
+        rows += self.handoff('Fix the drift', result='(session_id: local_dup, name: n)')
+        rows.append(self.record_write('c0ffee01'))
+        self.session(rows, project='proj', sid='sess-1')
+        self.session([self.briefed('Fix the leak'), self.says('ok')], project='proj', sid='sess-2')
+        self.session(self.handoff('Fix the other', result='(session_id: local_other, name: n)'),
+                     project='proj', sid='sess-3')
+        self.session([self.briefed('Fix the other'), self.says('ok')], project='proj', sid='sess-4')
+        # two transcripts start with the drift call's brief, so the call names neither
+        self.session([self.briefed('Fix the drift'), self.says('ok')], project='proj', sid='sess-5')
+        self.session([self.briefed('Fix the drift, as the other session said'), self.says('ok')], project='proj',
+                     sid='sess-6')
+        findings = [{'id': 'F1', 'outcome': 'to_owner', 'went': {'session': 'local_abc'}},
+                    {'id': 'F2', 'outcome': 'to_owner', 'went': {'session': 'local_other'}},
+                    {'id': 'F3', 'outcome': 'to_owner', 'went': {'session': 'local_zzz'}},
+                    {'id': 'F4', 'outcome': 'deferred', 'went': {'issue': 'o/r#1'}},
+                    {'id': 'F5', 'outcome': 'to_owner', 'went': {'session': 'local_dup'}}]
+        steps = [{'step': 'final_review', 'counts': {}, 'findings': findings}]
+        self.records([run_record(head='c0ffee01', schema=10, steps=steps),
+                      run_record(branch='nowin', head='0ff', schema=10, steps=[
+                          {'step': 'final_review', 'counts': {}, 'findings': findings[:1]}])])
+        data = self.json()
+        by = {r['record']['branch']: r for r in data['runs']}
+        started = next(s['key'] for s in data['sessions'] if s['file'].endswith('sess-2.jsonl'))
+        wents = [f['went'] for f in by['b']['steps'][0]['findings']]
+        self.assertEqual([w.get('key', 'none') for w in wents], [started, None, None, 'none', None])
+        self.assertEqual(by['nowin']['steps'][0]['findings'][0]['went'], {'session': 'local_abc', 'key': None})
+
     def test_a_proposed_handoff_a_session_started_from_joins_the_chain(self):
         # on an automated turn the started call errors and the retry only proposes a card; the owner clicks it
         brief = 'Handoff 1: continue at task 2'
@@ -2391,6 +2421,85 @@ class HealthCheck(Report):
         self.assertEqual([s['end'] for s in run['steps']][:3], [by_id['tr2']['end'], by_id['tr1']['end'], by_id['fc']['end']])
         self.assertEqual([s['step'] for s in run['skills'] if s['name'] == 'simplify'], [4])
         self.assertTrue(all(s['step'] is None for s in run['skills'] if s['name'] != 'simplify'))
+
+    def implement_window(self, steps, schema, implementers=('im1',), implementer='implementer'):
+        """A run of schema whose window launches an implementer, of type implementer, for each id in implementers,
+        then a task review tr1, with steps and the simplify step in its record."""
+        rows = []
+        for n, im in enumerate(implementers, 1):
+            rows += self.reviewed(im, 'done', subagent_type=implementer, description=f'Implement Task {n}')
+        rows += self.reviewed('tr1', 'Findings: critical=0 important=0 minor=0', subagent_type='task-reviewer',
+                              description='Review Task 1')
+        self.schema2_run(steps + [SIMPLIFY_STEP], rows, schema=schema)
+
+    def test_an_implement_step_ties_to_its_implementer_dispatch(self):
+        steps = [{'step': 'implement', 'agent_id': 'im1', 'task': 1, 'round': 0, 'rounds': [0, 1], 'counts': {},
+                  'findings': []},
+                 {'step': 'task_review', 'agent_id': 'tr1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}]
+        self.implement_window(steps, 10)
+        run = self.json()['runs'][0]
+        by_id = {d['id']: d for d in run['dispatches']}
+        self.assertEqual([d['kind'] for d in run['dispatches']], ['implement', 'task_review'])
+        self.assertEqual([d['step'] for d in run['dispatches']], [0, 1])
+        self.assertEqual(run['steps'][0]['time'], by_id['im1']['time'])
+        self.assertNotIn('<td>implement</td>', self.html())
+
+    def test_a_resumed_implementer_listed_twice_gets_the_duplicate_warning_only(self):
+        implement = {'step': 'implement', 'agent_id': 'im1', 'task': 1, 'counts': {}, 'findings': []}
+        steps = [dict(implement, round=0), dict(implement, round=1),
+                 {'step': 'task_review', 'agent_id': 'tr1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}]
+        self.implement_window(steps, 10)
+        # The record's two steps against one launch also differ in count, which is no tie warning.
+        warnings = [w for w in self.json()['totals']['health']['warnings'] if w['kind'].startswith('step_agent_')]
+        self.assertEqual([(w['kind'], w['text']) for w in warnings],
+                         [('step_agent_duplicate',
+                           'WARN: b (2026-11-05): implement step 1 and implement step 2 share agent id im1')])
+
+    def old_record_outputs(self, steps):
+        """--health, --brief, --json's warnings and scoreboard, and the sha256 (first 16 hex characters) of the --html
+        page without its Generated time, of a schema 9 run whose window launches two implementers and a task review,
+        built afresh with steps in its record."""
+        self.tearDown()
+        self.setUp()
+        self.implement_window(steps, 9, implementers=('im1', 'im2'))
+        data = self.json()
+        page = re.sub(r'<p>Generated [^ ]+\. ', '<p>', self.html())
+        return {'health': self.run_report('--health'), 'brief': self.run_report('--brief'),
+                'html': hashlib.sha256(page.encode()).hexdigest()[:16],
+                'warnings': [(w['text'], w['kind'], w['step']) for w in data['totals']['health']['warnings']],
+                'scoreboard': data['totals']['scoreboard']}
+
+    def test_an_old_record_with_implementer_dispatches_warns_nothing_new(self):
+        # The outputs are pinned as the reporter gave them before implementers had a step kind (commit 2361578): a
+        # general-purpose stand-in would change the named-role and model checks too.
+        warn = 'WARN: b (2026-11-05): '
+        strengths = warn + 'task_review step 1 strengths are missing, more than three, or lack a category or summary'
+        facts = warn + 'record lacks headline, spec, goal'
+        mismatch = warn + "task_review step 1's agent id im1 belongs to a non-step dispatch"
+        review_step = {'step': 'task_review', 'task': 1, 'round': 0, 'wave': None}
+        trial = "Advisor share of this week's Fable use: 0% ($0.00 of $0.00)\nTrial: paired plans 0/10 by 2026-12-20\n"
+        review = {'step': 'task_review', 'agent_id': 'tr1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}
+        for steps, health, brief, page, warnings in (
+                ([review], [strengths, facts], strengths + ' (+1 more, run --health)', 'be8787c50489a813',
+                 [(strengths, 'strengths_unrecorded', review_step), (facts, 'record_fact_missing', None)]),
+                ([dict(review, agent_id='im1')], [mismatch, strengths, facts], mismatch + ' (+2 more, run --health)',
+                 '5e90c0bf04e59a5d', [(mismatch, 'step_agent_mismatch', review_step),
+                                      (strengths, 'strengths_unrecorded', review_step),
+                                      (facts, 'record_fact_missing', None)])):
+            out = self.old_record_outputs(steps)
+            self.assertEqual(out['health'], '\n'.join(health + ['Git evidence unavailable for 1 runs\n']))
+            self.assertEqual(out['brief'], trial + brief + '\n')
+            self.assertEqual(out['warnings'], warnings)
+            self.assertEqual(out['html'], page)
+            self.assertNotIn('implement', out['scoreboard'])
+
+    def test_a_schema_10_record_counts_its_implement_steps(self):
+        implement = {'step': 'implement', 'agent_id': 'im1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}
+        review = {'step': 'task_review', 'agent_id': 'tr1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}
+        self.implement_window([implement, review], 10, implementers=('im1', 'im2'))
+        warnings = [w for w in self.json()['totals']['health']['warnings'] if w['kind'] == 'step_count_differs']
+        self.assertEqual([w['text'] for w in warnings],
+                         ['WARN: b (2026-11-05): record has 1 implement steps, transcript launched 2'])
 
     def calibrated_review_run(self):
         """calibrate, then a schema 4 run whose task_review step ties to its one dispatch by agent id."""
@@ -3569,6 +3678,50 @@ class HealthCheck(Report):
                      '"reported_severity"', '(schema 7)'):
             self.assertIn(name, schema['steps'])
 
+    def test_schema_10_steps_findings_and_kit_check_runs_reach_json(self):
+        steps = [{'step': 'implement', 'task': 1, 'round': 0, 'rounds': [0, 1], 'agent': 'implementer',
+                  'agent_id': 'im1', 'counts': {}, 'findings': []},
+                 {'step': 'fix_check', 'task': 1, 'round': 3, 'stop': True, 'counts': {}, 'findings': []},
+                 {'step': 'final_review', 'round': 0, 'counts': {}, 'findings': [
+                     {'id': 'F1', 'outcome': 'deferred', 'went': {'issue': 'o/r#90'}},
+                     {'id': 'F2', 'outcome': 'to_owner', 'went': {'session': 'local_abc'}, 'decision': 'kept'}]}]
+        runs = [{'kit': 'ui', 'task': 1, 'attempt': 1, 'result': 'failed'},
+                {'kit': 'ui', 'task': 1, 'attempt': 2, 'result': 'passed'}]
+        self.records([run_record(schema=10, stops=1, steps=steps, kit_check_runs=runs)])
+        run = self.json()['runs'][0]
+        self.assertEqual([(s['step'], s['rounds'], s['stop']) for s in run['steps']],
+                         [('implement', [0, 1], False), ('fix_check', None, True), ('final_review', None, False)])
+        f1, f2 = run['steps'][2]['findings']
+        self.assertEqual((f1['went'], f1['decision']), ({'issue': 'o/r#90'}, None))
+        self.assertEqual((f2['went']['session'], f2['decision']), ('local_abc', 'kept'))
+        self.assertEqual([(c['attempt'], c['result'], c['base_also']) for c in run['kit_check_runs']],
+                         [(1, 'failed', False), (2, 'passed', False)])
+
+    def test_malformed_schema_10_values_read_as_absent(self):
+        steps = [{'step': 'implement', 'task': 1, 'round': 0, 'rounds': [0, True, 'x', 2], 'stop': 1,
+                  'counts': {}, 'findings': []},
+                 {'step': 'final_review', 'counts': {}, 'findings': [
+                     {'id': 'F1', 'went': {'issue': 5}}, {'id': 'F2', 'went': {'issue': 'a#1', 'session': 's'}},
+                     {'id': 'F3', 'went': 'a#1', 'decision': 'maybe'}]}]
+        runs = ['x', {'kit': 'ui', 'attempt': 0, 'result': 'passed'},
+                {'kit': 'ui', 'attempt': True, 'result': 'passed'}, {'kit': 'ui', 'attempt': 1, 'result': 'nonsense'},
+                {'kit': 'ui', 'attempt': 1, 'result': 'passed', 'base_also': 1}]
+        self.records([run_record(schema=10, steps=steps, kit_check_runs=runs),
+                      run_record(branch='odd', schema=10, steps=[], kit_check_runs=5)])
+        by = {r['record']['branch']: r for r in self.json()['runs']}
+        self.assertEqual((by['b']['steps'][0]['rounds'], by['b']['steps'][0]['stop']), ([0, 2], False))
+        self.assertEqual([(f['went'], f['decision']) for f in by['b']['steps'][1]['findings']], [(None, None)] * 3)
+        self.assertEqual(by['b']['kit_check_runs'],
+                         [{'kit': 'ui', 'task': None, 'attempt': 1, 'result': 'passed', 'base_also': False}])
+        self.assertEqual(by['odd']['kit_check_runs'], [])
+
+    def test_schema_prints_the_schema_10_fields(self):
+        schema = json.loads(self.run_report('--schema'))
+        self.assertIn('kit_check_runs', schema)
+        self.assertIn('record format: 10', schema['schema'])
+        for name in ('"implement"', '"rounds"', '"stop"', '"went"', '"decision"', '(schema 10)'):
+            self.assertIn(name, schema['steps'])
+
     def test_a_runs_cleaned_waves_reach_json_and_the_page(self):
         self.records([run_record(schema=2, steps=[], waves=[{'wave': 'A', 'tasks': [3, 4], 'conflicts': 1},
                                                             {'wave': 'B', 'tasks': 'x'}, 'not a dict'])])
@@ -3727,7 +3880,7 @@ class HealthCheck(Report):
             'context': {'calls': 2, 'tokens': 1000010, 'median_tokens': 500005.0, 'max_tokens': 1000000,
                         'over_cap': True, 'calls_over_cap': 1, 'handoff': None, 'handoff_to': None},
             'tool_results': {'read': 0, 'edit': 0, 'run': 0, 'bash_other': 0, 'agent': 0, 'mcp': 0, 'other': 0},
-            'sweeps': {'inline': 0, 'delegated': 0},
+            'sweeps': {'inline': 0, 'delegated': 0}, 'sweep_list': [],
             'warns': ['WARN: session sess-1.jsonl: startup guidelines missing'],
             'warnings': [{'text': 'WARN: session sess-1.jsonl: startup guidelines missing', 'kind': 'startup_missing',
                           'run': None, 'session': file, 'step': None, 'skill': None, 'agent': None}],
@@ -4402,7 +4555,8 @@ class HealthCheck(Report):
                         ts=f'2026-11-05T10:00:{i:02d}.000Z')
         edit_read = asst('e1', [tool_use('e1', 'Edit', {'file_path': '/f2'})], ts='2026-11-05T10:00:20.000Z')
         edit_other = asst('e2', [tool_use('e2', 'Edit', {'file_path': '/other'})], ts='2026-11-05T10:00:40.000Z')
-        sweep = asst('a1', [tool_use('a1', 'Agent', {'subagent_type': 'sweeper', 'prompt': 'find x'})],
+        sweep = asst('a1', [tool_use('a1', 'Agent', {'subagent_type': 'sweeper', 'prompt': 'find x',
+                                                     'description': 'Find x'})],
                      ts='2026-11-05T10:00:50.000Z')
         launched = user([{'type': 'tool_result', 'tool_use_id': 'a1', 'content': 'found'}], ts='2026-11-05T10:00:50.500Z')
         notebook = [asst(f'n{i}', [tool_use(f'n{i}', 'Read', {'file_path': '/n.ipynb'})],
@@ -4415,6 +4569,33 @@ class HealthCheck(Report):
                      + [read(i) for i in range(41, 45)] + [sweep, launched] + notebook + [notebook_edit], project='proj')
         [session] = self.json()['sessions']
         self.assertEqual(session['sweeps'], {'inline': 1, 'delegated': 1})
+        # the run ended by an edit of one of its files and the notebook run are in neither the counts nor the list
+        self.assertEqual(session['sweep_list'], [
+            {'kind': 'inline', 'time': '2026-11-05T10:00:21.000Z', 'files': ['/f21', '/f22', '/f23', '/f24', '/f25']},
+            {'kind': 'delegated', 'time': sweep['timestamp'], 'agent_id': None, 'description': 'Find x'}])
+
+    def test_json_a_sweep_list_is_in_time_order(self):
+        sweep = asst('a1', [tool_use('a1', 'Agent', {'subagent_type': 'sweeper', 'prompt': 'find x',
+                                                     'description': 'Find x'})],
+                     ts='2026-11-05T10:00:01.000Z')
+        launched = user([{'type': 'tool_result', 'tool_use_id': 'a1', 'content': 'found'}], ts='2026-11-05T10:00:01.500Z')
+        reads = [asst(f'r{i}', [tool_use(f'r{i}', 'Read', {'file_path': f'/f{i}'})], ts=f'2026-11-05T10:00:{10 + i}.000Z')
+                 for i in range(1, 6)]
+        self.session([sweep, launched] + reads, project='proj')
+        [session] = self.json()['sessions']
+        self.assertEqual([s['kind'] for s in session['sweep_list']], ['delegated', 'inline'])
+
+    def test_json_a_runs_sweep_list_holds_its_delegated_sweep(self):
+        rows = self.reviewed('sw', 'found', subagent_type='sweeper', description='Find y')
+        self.schema2_run([SIMPLIFY_STEP], rows)
+        self.records([run_record(head='nowhere', branch='lost', schema=2)])
+        run, lost = self.json()['runs']
+        [dispatch] = run['dispatches']
+        self.assertEqual(run['sweep_list'],
+                         [{'kind': 'delegated', 'time': rows[0]['timestamp'], 'agent_id': 'sw', 'description': 'Find y'}])
+        self.assertEqual(run['sweep_list'][0]['agent_id'], dispatch['id'])
+        self.assertEqual(run['sweeps'], {'inline': 0, 'delegated': 1})
+        self.assertIsNone(lost['sweep_list'])
 
     def test_json_a_sweeper_that_never_launched_is_no_delegated_sweep(self):
         rows = self.agent('sw1', error="Agent type 'sweeper' not found. Available agents: general-purpose",
@@ -4778,6 +4959,11 @@ class HealthCheck(Report):
         self.assertEqual(board['stop_rule'], {'stops': 3})
         self.assertEqual(board['task_review']['outcomes'], {'ruled': 1})
 
+    def test_the_fix_round_cap_leaves_out_a_round_3_implement_step(self):
+        implement = {'step': 'implement', 'task': 1, 'round': 3, 'rounds': [3], 'counts': {}, 'findings': []}
+        self.records([run_record(schema=10, steps=[implement])])
+        self.assertEqual(self.json()['totals']['scoreboard']['fix_round_cap'], {'runs': 0, 'ruled': 0})
+
     def test_a_malformed_archive_path_reads_as_missing(self):
         self.final_run(loads=('subagent-driven-development',), archive='/p/a\u0000b.md', fix_growth=None)
         self.assertEqual(self.run_report('--health').splitlines(),
@@ -4799,7 +4985,7 @@ class HealthCheck(Report):
     def cache_fixture(self):
         """A covered kit run, its record of schema 8 with a headline, spec and goal, with a reviewed final review, a
         goal line and a start_session call, the session it started, and a second session with an advisor iteration, a
-        hook decision and a typed trigger, with usage readings for the estimates."""
+        hook decision, a typed trigger and an inline sweep, with usage readings for the estimates."""
         self.calibrate()
         rows = self.reviewed('fr', 'Findings: critical=0 important=0 minor=0 unneeded=0',
                              sub_model='claude-fable-5-1', sub_effort='high', subagent_type='final-reviewer',
@@ -4810,7 +4996,8 @@ class HealthCheck(Report):
         self.session([self.briefed('Build the next slice, in full'), self.says('ok')], project='proj', sid='sess-3')
         self.session([asst('adv', iterations=[executor(), ADVISOR], ts=self.ts()),
                       hook_row('guard-main-commit.py', decision('ask', 'commit on main'), ts=self.ts()),
-                      user('grill me', ts=self.ts())], project='proj', sid='sess-2')
+                      user('grill me', ts=self.ts())] + [self.read(f'/s{i}') for i in range(5)],
+                     project='proj', sid='sess-2')
 
     def outputs(self, *cache):
         data = self.json(*cache)
@@ -4821,6 +5008,7 @@ class HealthCheck(Report):
     def test_the_cache_never_changes_the_report(self):
         self.cache_fixture()
         plain = self.outputs('--no-cache')
+        self.assertTrue(any(s['sweep_list'] for s in plain[0]['sessions']))
         self.assertFalse(os.path.exists(os.path.join(self.root, 'cache')))
         self.assertEqual(self.outputs(), plain)  # cold
         self.assertEqual(self.outputs(), plain)  # warm

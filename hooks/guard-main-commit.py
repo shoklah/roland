@@ -148,11 +148,18 @@ def resolve(base, path, variables):
     # On Windows a path still rooted at / is a Git Bash mount (/tmp), which native Python can't find.
     if re.search(r'[*?]', path) or path == '-' or (WINDOWS and path.startswith('/')):
         return UNKNOWN
-    if os.path.isabs(path):
-        return os.path.normpath(path)
-    if base is UNKNOWN:
-        return UNKNOWN
-    return os.path.normpath(os.path.join(base, path))
+    if not os.path.isabs(path):
+        if base is UNKNOWN:
+            return UNKNOWN
+        path = os.path.join(base, path)
+    # Bash fails a cd to a folder that isn't there and stays put, and a folder the command makes later may be on any branch.
+    # It also fails when a `..` follows a missing folder or a file, so each folder before a `..` must exist too.
+    seps = re.escape(os.sep + (os.altsep or ''))
+    for end in [m.start() for m in re.finditer(rf'(?<=[{seps}])\.\.(?=[{seps}]|$)', path)] + [len(path)]:
+        folder = os.path.normpath(path[:end])
+        if not (os.path.isdir(folder) and os.access(folder, os.X_OK)):
+            return UNKNOWN
+    return os.path.normpath(path)
 
 
 def run_git(folder, *args):

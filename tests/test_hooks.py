@@ -208,6 +208,36 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
             with self.subTest(cwd=cwd, command=command):
                 self.assertEqual(self.decision(command, cwd=cwd), 'ask')
 
+    def test_asks_when_a_cd_or_dash_c_target_does_not_exist(self):
+        # Bash fails a cd to a missing folder and stays where it was, so `;` or `||` commits here, on main.
+        cases = [
+            'cd @root@/no-such-dir; git commit -m x',
+            'cd @root@/no-such-dir || git commit -m x',
+            'cd no-such-dir; git commit -m x',
+            'git -C @root@/no-such-dir commit -m x',
+            'cd @main@/.git/HEAD; git commit -m x',
+            'git worktree add ../not-created-yet -b later && cd ../not-created-yet && git commit -m x',
+            'pushd @root@/no-such-dir; git commit -m x',
+            # Bash fails a cd whose `..` follows a missing folder or a file, though the path would collapse to one that exists.
+            'cd @feature@/no-such-dir/..; git commit -m x',
+            'cd ../feature-repo/no-such-dir/.. || git commit -m x',
+            'cd @feature@/.git/HEAD/../..; git commit -m x',
+        ]
+        for command in cases:
+            with self.subTest(command=command):
+                out = self.run_guard(command, cwd='main')
+                self.assertEqual(out and out['permissionDecision'], 'ask')
+                self.assertIn("can't tell", out['permissionDecisionReason'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows ignores a folder\'s mode bits, so chmod 0 leaves it searchable')
+    @unittest.skipIf(os.name != 'nt' and os.geteuid() == 0, 'root searches any folder')
+    def test_asks_when_a_cd_target_cannot_be_searched(self):
+        locked = os.path.join(self.dirs['root'], 'locked')
+        os.makedirs(locked)
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)  # so tearDownClass can remove it
+        self.assertEqual(self.decision('cd @root@/locked; git commit -m x', cwd='main'), 'ask')
+
     def test_git_variables_in_the_hook_environment_do_not_hide_main(self):
         env = {'GIT_DIR': os.path.join(self.dirs['feature'], '.git')}
         self.assertEqual(self.decision('git commit -m x', cwd='main', env=env), 'ask')
@@ -261,8 +291,7 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
         self.assertIs(guard.resolve(self.dirs['plain'], '/tmp/repo', {}), guard.UNKNOWN)
         self.assertIn("can't tell", guard.stop_reason('cd /tmp/repo && git commit -m x', self.dirs['plain']))
         guard.WINDOWS = False
-        self.assertEqual(guard.resolve(self.dirs['plain'], '/tmp/repo', {}),
-                         os.path.normpath(os.path.join(self.dirs['plain'], '/tmp/repo')))
+        self.assertEqual(guard.resolve(self.dirs['plain'], self.dirs['plain'], {}), os.path.normpath(self.dirs['plain']))
 
 
 class FolderVariablesSetInTheSameCommand(RepoFixture):
@@ -346,7 +375,8 @@ class LeavesEverythingElseAlone(RepoFixture):
             ('main', 'git checkout -b new-work && cd sub && git commit -m x'),
             ('main', 'cd @feature@ && git commit -m x'),
             ('main', 'git -C @feature@ commit -m x'),
-            ('main', 'git worktree add ../not-created-yet -b later && cd ../not-created-yet && git commit -m x'),
+            ('main', 'cd @root@/no-such-dir; cd @feature@ && git commit -m x'),
+            ('main', 'cd sub/../../feature-repo && git commit -m x'),
             ('feature', '(cd @main@ && git status); git commit -m x'),
             ('feature', 'git checkout main -- file.txt && git commit -m x'),
         ]

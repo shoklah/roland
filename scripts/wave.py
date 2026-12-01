@@ -255,6 +255,7 @@ def merge(opts, toplevel, run_branch):
         return {'error': '%s has uncommitted changes: commit or discard them first' % toplevel}, 1
     merged = []
     for n in opts.tasks:
+        # workflow-report.py's WAVE_MERGE_SUBJECT reads this subject: keep them the same.
         r = git(toplevel, 'merge', '--no-ff', '--no-edit', '-m', 'merge: task %d' % n, task_branch(run_branch, n))
         if r.returncode != 0:
             if git(toplevel, 'rev-parse', '-q', '--verify', 'MERGE_HEAD').returncode != 0:

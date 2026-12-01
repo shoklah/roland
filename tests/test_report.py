@@ -219,7 +219,7 @@ class Report(unittest.TestCase):
 
     def repo(self):
         """A temp git repo and change(name, message, date=None, text=None), which appends text (by default the
-        message) to a file, commits it and returns the commit."""
+        message) to a file, commits it and returns the commit; change.git(*args, date=None) runs git in the repo."""
         repo = os.path.join(self.root, 'repo with spaces')
         os.makedirs(repo)
 
@@ -241,6 +241,7 @@ class Report(unittest.TestCase):
         git('config', 'user.email', 't@example.test')
         git('config', 'user.name', 't')
         git('config', 'commit.gpgsign', 'false')
+        change.git = git
         return repo, change
 
     def report_args(self, *args):
@@ -1488,6 +1489,8 @@ SIMPLIFY_STEP = {'step': 'simplify', 'counts': {'applied': 0, 'skipped': 0}, 'fi
 FINAL_STEP = {'step': 'final_review', 'counts': {'critical': 0, 'important': 0, 'minor': 0, 'unneeded': 0},
               'findings': []}
 CLEAN = 'Findings: critical=0 important=0 minor=0 unneeded=0'
+ASKS_FOR_CONVENTION = ('### Important\n\n1. The new helper is a convention: record it under `## Code conventions`.\n\n'
+                       'Findings: critical=0 important=1 minor=0 unneeded=0')
 AFTER_CUTOVER = {'date': '2026-11-11T00:00:00Z'}  # a run dated on PAIRS_FROM; the test puts its rows past final-reviewer's PAST_PINS row too, so a Fable/high review passes on no other ground
 PAIR_NOW = ('--now', '2026-11-11T12:00:00Z')
 
@@ -2024,16 +2027,14 @@ class HealthCheck(Report):
         none = change('code.txt', 'feat: code only')
         # its own head: a record is tied to its record write by its head
         more = change('code.txt', 'feat: more code')
-        open_finding = ('### Important\n\n1. The new helper is a convention: record it under `## Code conventions`.\n\n'
-                        'Findings: critical=0 important=1 minor=0 unneeded=0')
         minor_only = ('### Important\n\n1. A bug in code.txt.\n\n### Minor\n\n1. Maybe note it under '
                       '`## Code conventions`.\n\nFindings: critical=0 important=1 minor=1 unneeded=0')
         contradicted = ('### Important\n\n1. The colour contradicts the `## Code conventions` entry on the palette.\n\n'
                         'Findings: critical=0 important=1 minor=0 unneeded=0')
         found = {'critical': 0, 'important': 1, 'minor': 0, 'unneeded': 0}
         self.run_on_repo(repo, [
-            (run_record(branch='added', base=base, head=added, final_findings=found), open_finding),
-            (run_record(branch='elsewhere', base=added, head=elsewhere, final_findings=found), open_finding),
+            (run_record(branch='added', base=base, head=added, final_findings=found), ASKS_FOR_CONVENTION),
+            (run_record(branch='elsewhere', base=added, head=elsewhere, final_findings=found), ASKS_FOR_CONVENTION),
             (run_record(branch='minor', base=elsewhere, head=none, final_findings=dict(found, minor=1)), minor_only),
             (run_record(branch='contradicted', base=none, head=more, final_findings=found), contradicted),
         ])
@@ -2066,6 +2067,75 @@ class HealthCheck(Report):
         ])
         self.assertEqual(self.health(), ["WARN: off (2026-11-05): record's fix_added 10 differs from git's 40"])
         self.assertEqual(self.kinds(), ['fix_added_differs'])
+
+    def merged_and_waved(self, change, own, other, task):
+        """On branch feat from main: change(*own), a merge of main after change(*other) on it, then change(*task) on
+        feat-task-1 merged in by wave.py's 'merge: task 1'. Returns the commit after the merge from main and the head."""
+        git = change.git
+        git('checkout', '-q', '-b', 'feat')
+        change(*own)
+        git('checkout', '-q', 'main')
+        change(*other)
+        git('checkout', '-q', 'feat')
+        git('merge', '-q', '--no-edit', 'main')
+        merged = git('rev-parse', 'HEAD')
+        git('checkout', '-q', '-b', 'feat-task-1')
+        change(*task)
+        git('checkout', '-q', 'feat')
+        git('merge', '-q', '--no-ff', '--no-edit', '-m', 'merge: task 1', 'feat-task-1')
+        return merged, git('rev-parse', 'HEAD')
+
+    def test_fix_growth_follows_only_the_branchs_own_commits(self):
+        repo, change = self.repo()
+
+        def lines(tag, n):
+            return ''.join(f'{tag} {i}\n' for i in range(n))
+
+        # Each part is past FIX_GROWTH_SLACK, so leaving either out, or counting main's, warns.
+        base = change('a.txt', 'base')
+        # a wave task's fix round, on its task branch, comes in through wave.py's merge and counts
+        merged, head = self.merged_and_waved(
+            change, ('b.txt', 'fix: address review findings: round 1', None, lines('b', 30)),
+            ('c.txt', 'fix: address review findings: another branch', None, lines('c', 100)),
+            ('d.txt', 'fix: address review findings: task 1', None, lines('d', 30)))
+        growth = {'task_added': 0, 'task_removed': 0, 'fix_added': 30, 'fix_removed': 0, 'unplanned_files': []}
+        self.run_on_repo(repo, [(run_record(branch='own', base=base, head=merged, fix_growth=growth), CLEAN),
+                                (run_record(branch='wave', base=merged, head=head, fix_growth=growth), CLEAN)])
+        self.assertEqual(self.health(), ['Health: no problems'])
+
+    def test_conventions_follow_only_the_branchs_own_commits(self):
+        repo, change = self.repo()
+        base = change('CLAUDE.md', 'base', text='# Project\n\n## Code conventions\n\n- rule 1\n')
+        # main's convention reaches the branch through a merge from main: not its own; the wave task's counts
+        merged, head = self.merged_and_waved(
+            change, ('code.txt', 'feat: code only'), ('CLAUDE.md', 'feat: another branch', None, '- main rule\n'),
+            ('CLAUDE.md', 'feat: task 1 convention', None, '- task rule\n'))
+        found = {'critical': 0, 'important': 1, 'minor': 0, 'unneeded': 0}
+        self.run_on_repo(repo, [
+            (run_record(branch='own', base=base, head=merged, final_findings=found), ASKS_FOR_CONVENTION),
+            (run_record(branch='wave', base=merged, head=head, final_findings=found), ASKS_FOR_CONVENTION)])
+        self.assertEqual(self.health(), [
+            'WARN: own (2026-11-05): final review asked for a ## Code conventions entry but the branch added none'])
+
+    def test_later_fixes_follow_only_the_branchs_own_files(self):
+        repo, change = self.repo()
+        base = change('a.txt', 'base')
+        _, head = self.merged_and_waved(change, ('run.txt', 'feat: the run'), ('main.txt', 'feat: another branch'),
+                                        ('task.txt', 'feat: task 1'))
+        change('run.txt', 'fix: on the run file', '2026-10-04T12:00:00Z')
+        change('task.txt', 'fix: on the task file', '2026-10-04T13:00:00Z')
+        change('main.txt', 'fix: on the merged-in file', '2026-10-04T14:00:00Z')
+        self.records([run_record(date='2026-10-01T12:00:00Z', project=repo, branch='feature', base=base, head=head)])
+        fixes = '\n'.join(section(self.run_report(), 'Later fix commits'))
+        self.assertIn('fix: on the run file', fixes)
+        self.assertIn('fix: on the task file', fixes)
+        self.assertNotIn('fix: on the merged-in file', fixes)
+
+    def test_the_wave_merge_subject_is_wave_pys(self):
+        with open(os.path.join(SCRIPTS_DIR, 'workflow-report.py'), encoding='utf-8') as f:
+            subject = re.search(r"^WAVE_MERGE_SUBJECT = '([^']*)'", f.read(), re.M).group(1)
+        with open(os.path.join(SCRIPTS_DIR, 'wave.py'), encoding='utf-8') as f:
+            self.assertIn(f"'-m', '{subject}%d' % n", f.read())
 
     def test_unusable_git_is_skipped_without_warn(self):
         # the default project /p is not there; the second project is a folder but not a repo
@@ -2950,6 +3020,22 @@ class HealthCheck(Report):
             "fix-check verdicts in findings don't add up to the fix-check steps' counts",
         )])
         self.assertEqual(self.kinds(), ['findings_dont_add_up'] * 4 + ['verdicts_dont_add_up'])
+
+    def test_a_simplify_finding_marked_fixed_counts_as_applied(self):
+        simplify = {'step': 'simplify', 'counts': {'applied': 2, 'skipped': 1},
+                    'findings': [{'id': 'S1', 'summary': 's', 'outcome': 'fixed'},
+                                 {'id': 'S2', 'summary': 's', 'outcome': 'applied'},
+                                 {'id': 'S3', 'summary': 's', 'outcome': 'declined', 'reason': 'r'}]}
+        rows = self.reviewed('fr', CLEAN, subagent_type='final-reviewer', description='Final review')
+        self.schema2_run([simplify, FINAL_STEP], rows)
+        self.assertEqual(self.health(), ['Health: no problems'])
+
+    def test_a_started_time_with_a_bare_hhmm_offset_is_read_with_its_offset(self):
+        # 11:00+0100 is 10:00 UTC, before the dispatch; read as 11:00 UTC the window would hold no dispatch
+        rows = self.reviewed('fr', CLEAN, subagent_type='final-reviewer', description='Final review')
+        simplify = {'step': 'simplify', 'counts': {'applied': 0, 'skipped': 0}, 'findings': []}
+        self.schema2_run([simplify, FINAL_STEP], rows, started='2026-11-05T11:00:00+0100')
+        self.assertEqual(self.health(), ['Health: no problems'])
 
     def test_a_ruled_severity_adds_up_under_the_reviewers(self):
         def task(n, **extra):

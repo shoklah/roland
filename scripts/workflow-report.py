@@ -426,7 +426,8 @@ def reported(f):
 ADDS_UP = {'plan_simplify': (lambda f: {'cut': 'cuts', 'flag': 'flags'}.get(f['kind']), ('cuts', 'flags')),
            'plan_review': (lambda f: 'findings', ('findings',)),
            'task_review': (reported, FINDINGS),
-           'simplify': (lambda f: 'applied' if f['outcome'] == 'applied' else 'skipped', ('applied', 'skipped')),
+           'simplify': (lambda f: 'applied' if f['outcome'] in ('applied', 'fixed') else 'skipped',
+                        ('applied', 'skipped')),
            'final_review': (reported, FINDINGS),
            'kit_review': (reported, KIT_FINDINGS)}
 TEST_RESULTS = ('passed', 'failed', 'no_tests', 'couldnt_run', 'exempt')
@@ -505,6 +506,7 @@ SEVERITY = re.compile(r'[#*_\s\d.)-]*(critical|important|minor)\b', re.I)
 NOT_PROPORTIONATE = 'fixed, not proportionate'
 CONVENTIONS = '## Code conventions'
 FIX_ROUND_SUBJECT = 'fix: address review findings'
+WAVE_MERGE_SUBJECT = 'merge: task '  # wave.py merge's commit subject, 'merge: task %d': keep them the same
 FIX_GROWTH_SLACK = 20  # lines; a recorded fix_added is off when it misses git's by more than this and by over 50%
 NOT_FOUND = re.compile(r"Agent type '([^']*)' not found")
 STARTUP_TAG = b'<karpathy-guidelines-session-start>'
@@ -622,9 +624,13 @@ def parse_time(value):
         t = datetime.datetime.fromisoformat(text)
     except ValueError:
         try:
-            t = datetime.datetime.strptime(text[:19], '%Y-%m-%dT%H:%M:%S')
+            # Python 3.9's fromisoformat needs the offset's colon: +0100 reads as +01:00.
+            t = datetime.datetime.fromisoformat(re.sub(r'([+-]\d\d)(\d\d)$', r'\1:\2', text))
         except ValueError:
-            return None
+            try:
+                t = datetime.datetime.strptime(text[:19], '%Y-%m-%dT%H:%M:%S')
+            except ValueError:
+                return None
     if t.tzinfo is None:
         t = t.replace(tzinfo=datetime.timezone.utc)
     return t.astimezone(datetime.timezone.utc)
@@ -1691,14 +1697,16 @@ def git(project, *args):
 
 
 def later_fixes(run):
-    """Commits whose subject starts with "fix" (any case) touching the run's files within 14 days after it."""
+    """Commits whose subject starts with "fix" (any case) touching any file the run's own commits (own_log)
+    changed, even one they changed back, within 14 days after it."""
     project, base, head, t = run.get('project'), run.get('base'), run.get('head'), run.get('_time')
     if not all(isinstance(v, str) and v for v in (project, base, head)) or t is None or not os.path.isdir(project):
         return []
+    out = own_log(project, base, head, '--name-only', '-z', '--format=')
+    files = sorted({f for f in (out or '').split('\0') if f})
+    if not files:
+        return []
     try:
-        files = [f for f in git(project, 'diff', '--name-only', '-z', base, head).split('\0') if f]
-        if not files:
-            return []
         until = t + datetime.timedelta(days=FIX_WINDOW_DAYS)
         out = git(project, 'log', '--all', '-i', '--grep=^fix', '--since=' + t.isoformat(),
                   '--until=' + until.isoformat(), '--format=%h%x09%cI%x09%s', '--', *[':(literal)' + f for f in files])
@@ -1718,14 +1726,47 @@ def git_range(project, base, head, command, *args):
         return None
 
 
+@functools.lru_cache(maxsize=None)
+def own_ranges(project, base, head):
+    """The ranges holding the branch's own commits in base..head, or None: base..head itself and, for each wave.py
+    merge on its first-parent line, the task branch's side ^1..^2. Never what a merge from another branch brought."""
+    ranges, todo = [], [(base, head)]
+    while todo:
+        start, end = todo.pop()
+        merges = git_range(project, start, end, 'log', '--first-parent', '--merges', '--format=%H %s')
+        if merges is None:
+            return None
+        for sha, _, subject in (line.partition(' ') for line in merges.splitlines()):
+            if subject.startswith(WAVE_MERGE_SUBJECT):
+                todo.append((sha + '^1', sha + '^2'))
+        ranges.append((start, end))
+    return tuple(ranges)
+
+
+def own_log(project, base, head, *args):
+    """git log *args over the branch's own commits in base..head (own_ranges), their first-parent lines with merge
+    diffs off, or None."""
+    # A record's value may be any JSON: only strings reach the cached own_ranges.
+    ranges = own_ranges(project, base, head) if all(isinstance(v, str) for v in (project, base, head)) else None
+    if ranges is None:
+        return None
+    outs = [git_range(project, start, end, 'log', '--first-parent', '--diff-merges=off', *args)
+            for start, end in ranges]
+    return None if None in outs else ''.join(outs)
+
+
 def conventions_added(project, base, head):
-    """Non-blank lines added under ## Code conventions in the project's root CLAUDE.md over base..head, or None."""
-    # Whole-file context, so the heading above each added line is in the diff.
-    out = git_range(project, base, head, 'diff', '--no-color', '--no-ext-diff', '--unified=1000000', '--', 'CLAUDE.md')
+    """Non-blank lines added under ## Code conventions in the project's root CLAUDE.md, summed over the branch's own
+    commits (own_log) in base..head, a line added and later removed included, or None."""
+    # Whole-file context, so the heading above each added line is in each commit's patch.
+    out = own_log(project, base, head, '-p', '--format=', '--no-color', '--no-ext-diff', '--unified=1000000',
+                  '--', 'CLAUDE.md')
     if out is None:
         return None
     heading, added, body = None, 0, False
     for line in out.splitlines():
+        if line.startswith('diff --git '):
+            heading, body = None, False
         body = body or line.startswith('@@')
         if not body or line[:1] not in ('+', ' '):
             continue
@@ -1738,8 +1779,9 @@ def conventions_added(project, base, head):
 
 
 def recompute_fix_growth(project, base, head):
-    """Lines added and removed over base..head by fix-round commits and by the other commits, or None."""
-    out = git_range(project, base, head, 'log', '--no-color', '--numstat', '--format=%x00%s')
+    """Lines added and removed by the branch's own commits (own_log) over base..head, split into fix-round commits and
+    the other commits, or None."""
+    out = own_log(project, base, head, '--no-color', '--numstat', '--format=%x00%s')
     if out is None:
         return None
     growth = dict.fromkeys(('task_added', 'task_removed', 'fix_added', 'fix_removed'), 0)

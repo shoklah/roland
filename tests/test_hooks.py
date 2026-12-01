@@ -229,6 +229,59 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
                 self.assertEqual(out and out['permissionDecision'], 'ask')
                 self.assertIn("can't tell", out['permissionDecisionReason'])
 
+    def test_asks_after_a_cd_pushd_or_popd_it_cannot_follow(self):
+        # The guard keeps no directory stack, and bash and zsh disagree on a bare pushd, on two paths (zsh's string
+        # substitution) and on `cd +N`; both fail `cd -1` and stay put, and `cd -P` reads a `..` after a symlink physically.
+        # A folder named +1 makes the old reading land on main, so only the + rule makes the +1 cases ask "can't tell".
+        os.mkdir(os.path.join(self.dirs['main'], '+1'))
+        self.addCleanup(os.rmdir, os.path.join(self.dirs['main'], '+1'))
+        # A quoted folder name that starts with # is no comment, but the guard sees it unquoted, so it can't tell.
+        os.mkdir(os.path.join(self.dirs['main'], '#x'))
+        self.addCleanup(os.rmdir, os.path.join(self.dirs['main'], '#x'))
+        cases = [
+            'pushd @feature@; popd; git commit -m x',
+            'popd; git commit -m x',
+            'popd -n; git commit -m x',
+            'pushd; git commit -m x',
+            'pushd -1; git commit -m x',
+            'pushd -n @feature@; git commit -m x',
+            'pushd +1; git commit -m x',
+            'pushd @feature@ x; git commit -m x',
+            'cd -1; git commit -m x',
+            'cd @feature@ x; git commit -m x',
+            'cd +1; git commit -m x',
+            'cd -P @feature@; git commit -m x',
+            "cd '#x'; git commit -m x",
+        ]
+        for command in cases:
+            with self.subTest(command=command):
+                out = self.run_guard(command, cwd='main')
+                self.assertEqual(out and out['permissionDecision'], 'ask')
+                self.assertIn("can't tell", out['permissionDecisionReason'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows forbids > in a folder name')
+    def test_asks_after_a_cd_into_a_quoted_folder_holding_a_redirect_sign(self):
+        # The guard sees the quoted name unquoted, as a redirect, so it can't tell the shell lands in main/a>b.
+        os.mkdir(os.path.join(self.dirs['main'], 'a>b'))
+        self.addCleanup(os.rmdir, os.path.join(self.dirs['main'], 'a>b'))
+        out = self.run_guard("cd 'a>b'; git commit -m x", cwd='main')
+        self.assertEqual(out and out['permissionDecision'], 'ask')
+        self.assertIn("can't tell", out['permissionDecisionReason'])
+
+    def test_asks_after_a_checkout_or_switch_it_cannot_place(self):
+        # The feature repo also has a main branch, so a checkout the guard can't tie to it may move it onto main.
+        cases = [
+            ('popd; git checkout main; cd @feature@ && git commit -m x', "can't tell"),
+            ('popd; git switch main; (cd @feature@ && git commit -m x)', "can't tell"),
+            ('popd; git checkout main; bash -c "cd @feature@ && git commit -m x"', "can't tell"),
+            ('pushd @feature@ >/dev/null && git checkout main && git -C @feature@ commit -m x', "'main'"),
+        ]
+        for command, reason in cases:
+            with self.subTest(command=command):
+                out = self.run_guard(command, cwd='feature')
+                self.assertEqual(out and out['permissionDecision'], 'ask')
+                self.assertIn(reason, out['permissionDecisionReason'])
+
     @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows ignores a folder\'s mode bits, so chmod 0 leaves it searchable')
     @unittest.skipIf(os.name != 'nt' and os.geteuid() == 0, 'root searches any folder')
     def test_asks_when_a_cd_target_cannot_be_searched(self):
@@ -379,6 +432,15 @@ class LeavesEverythingElseAlone(RepoFixture):
             ('main', 'cd sub/../../feature-repo && git commit -m x'),
             ('feature', '(cd @main@ && git status); git commit -m x'),
             ('feature', 'git checkout main -- file.txt && git commit -m x'),
+            ('feature', '(pushd @main@; popd); git commit -m x'),
+            ('main', 'popd; cd @feature@ && git commit -m x'),
+            ('main', 'pushd @feature@ && git commit -m x'),
+            ('main', 'cd -- @feature@ && git commit -m x'),
+            ('main', 'pushd @feature@ >/dev/null && git commit -m x'),
+            ('main', 'cd @feature@ 2>/dev/null && git commit -m x'),
+            ('main', 'cd @feature@ > /dev/null && git commit -m x'),
+            ('main', 'cd @feature@ # note\ngit commit -m x'),
+            ('main', 'cd -L @feature@ && git commit -m x'),
         ]
         for cwd, command in cases:
             with self.subTest(cwd=cwd, command=command):

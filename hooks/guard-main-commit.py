@@ -236,9 +236,27 @@ def stop_reason(command, folder, switched=None, variables=None):
         name = command_name(words[0])
         if name in DECLARATIONS:
             record_assignments(words[1:], variables)
+        elif name == 'popd':
+            folder = UNKNOWN
         elif name in ('cd', 'pushd'):
-            paths = [w for w in words[1:] if not w.startswith('-') or w == '-']
-            folder = resolve(folder, paths[0], variables) if paths else os.path.expanduser('~')
+            # A redirect or a comment ends the arguments; quotes are gone by now, so a cut that leaves no path may have
+            # cut a quoted folder name, and the folder is unknown.
+            args = words[1:]
+            for i, word in enumerate(args):
+                if re.search('[<>]', word) or word.startswith('#'):
+                    args = args[:i]
+                    break
+            paths = [w for w in args if not w.startswith('-') or w == '-']
+            options = [w for w in args if w.startswith('-') and w != '-']
+            # No directory stack is kept; a pushd option or +N doesn't move to a path, bash and zsh disagree on a bare
+            # pushd, on two paths (zsh's string substitution) and on a cd +N, and of a cd's options only -L and -- move
+            # to the path as read (both fail `cd -1`, and -P reads a `..` after a symlink physically).
+            if (len(paths) > 1 or (paths and paths[0].startswith('+')) or (not paths and len(args) < len(words) - 1)
+                    or (name == 'pushd' and (options or not paths))
+                    or (name == 'cd' and any(o not in ('-L', '--') for o in options))):
+                folder = UNKNOWN
+            else:
+                folder = resolve(folder, paths[0], variables) if paths else os.path.expanduser('~')
         elif name == 'eval':
             reason = stop_reason(' '.join(words[1:]), folder, switched, variables)
             if reason:
@@ -255,7 +273,9 @@ def stop_reason(command, folder, switched=None, variables=None):
             target, subcommand, rest = parse_git(words[1:], folder, variables)
             if overridden:
                 target = UNKNOWN
-            if subcommand in ('checkout', 'switch') and target is not UNKNOWN:
+            if subcommand in ('checkout', 'switch') and target is UNKNOWN:
+                switched[UNKNOWN] = UNKNOWN  # It may have moved any repository, so every later commit asks.
+            elif subcommand in ('checkout', 'switch'):
                 top = git_output(target, 'rev-parse', '--show-toplevel')
                 branch = switch_target(subcommand, rest, target) if top else None
                 if branch:
@@ -268,7 +288,7 @@ def stop_reason(command, folder, switched=None, variables=None):
 
 
 def commit_reason(folder, switched):
-    if folder is UNKNOWN:
+    if folder is UNKNOWN or UNKNOWN in switched:
         return ("This command commits, but the guard can't tell which branch it would land on. "
                 'Approve it only if that branch is not main or master.')
     top = git_output(folder, 'rev-parse', '--show-toplevel')

@@ -106,3 +106,4 @@
 - On Windows a hook turns a path it reads (a payload's `transcript_path` or `cwd`, or a `cd`/`-C` target) into the native form before using it: `\` as `/` for transcript paths, and a leading Git Bash drive (`MSYS_DRIVE`, copied from the reporter) as an upper-case `C:`.
 - On Windows `kit.py show` prints each check's command with `{kit}` as the folder with `/` separators, quoted when it holds a space, and `/usr/bin/python3` as `python_word`'s running Python.
 - Scripts, hooks and the installer run on macOS, Linux and native Windows under Git Bash; the reporter and the installer compare paths through `norm_path` and print a path as read.
+- The commit guard follows a `cd`, `pushd` or `git -C` only where bash and zsh both land in the folder it reads, keeping no directory stack; any other form, `popd` included, leaves the folder unknown, and a checkout or switch in an unknown folder makes every later commit ask.

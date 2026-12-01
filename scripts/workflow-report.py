@@ -106,7 +106,6 @@ Weeks run from Sunday 07:00 UTC. Costs are list-price estimates at each model's 
 import argparse
 import bisect
 import datetime
-import fcntl
 import functools
 import glob
 import hashlib
@@ -120,6 +119,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 
 OUTCOMES = ('fixed', 'applied', 'declined', 'deferred', 'ruled', 'open', 'to_owner', 'not_built')
 DECISIONS = ('kept', 'refused')
@@ -131,6 +131,12 @@ STEP_KINDS = ('plan_simplify', 'plan_review', 'task_review', 'fix_check', 'simpl
 SCORED_KINDS = tuple(kind for kind in STEP_KINDS if kind != 'implement')  # the scoreboard's and the page's rows
 KIT_RESULTS = ('passed', 'failed', 'couldnt_run')
 KIT_RULES = '/docs/kits.md'  # the workflow's installed kits rules file, as the end of a read path
+WINDOWS = os.name == 'nt'
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+MSYS_DRIVE = re.compile(r'^/([A-Za-z])(?=/|$)')  # a Git Bash path's drive, as /c in /c/Users
 PLAN_TASK = re.compile(r'^### Task (\d+)')
 PLAN_KIT = re.compile(r'^\*\*Kit:\*\* (?!exempt:)([\w-]+)')
 
@@ -515,7 +521,7 @@ HEALTH_NEEDLES = (b'"Agent"', b'simplify', b'workflow-log.jsonl', b'karpathy-gui
                   b'"is_error":true', b'"is_error": true', b'Base directory for this skill', b'rill me',
                   b'command-name', b'docs/superpowers/', b'"custom-title"', b'start_session',
                   b'isCompactSummary', b'wrap_up', b'AskUserQuestion', b'stop_hook_summary', b'hook_blocking_error',
-                  b'"Goal:', b'\\nGoal:', b'Handoff ')
+                  b'"Goal:', b'\\nGoal:', b'Handoff ') + ((b'docs\\\\superpowers',) if WINDOWS else ())
 SKILL_LOADED = 'Base directory for this skill: '
 SPECS_AND_PLANS = {'spec': 'docs/superpowers/specs/', 'plan': 'docs/superpowers/plans/'}
 GOAL_LINE = re.compile(r'^Goal: *(.+?) *$', re.M)  # plain only, so a plan header's **Goal:** line is never a goal
@@ -531,9 +537,18 @@ def bash_head(command):
     return BASH_PREFIX.sub('', command.lstrip())
 
 
-def tool_class(name, inp):
+def norm_path(path, windows=WINDOWS):
+    """path as this OS compares it: unchanged off Windows; on Windows with each \\ as /, a leading Git Bash drive
+    (/c) as c: and casefolded. For comparing only: output prints a path as read."""
+    if not windows:
+        return path
+    return MSYS_DRIVE.sub(r'\1:', path.replace('\\', '/')).casefold()
+
+
+def tool_class(name, inp, windows=WINDOWS):
     """A tool call's TOOL_CLASSES class, from its name and its input dict. A Bash call is classed by its first command
-    after BASH_PREFIX: a git one by its subcommand, else by its first word."""
+    after BASH_PREFIX: a git one by its subcommand, else by its first word; on Windows a quoted first word is read up to
+    its closing quote, and one naming a path by its base name less any .exe."""
     if name in ('Read', 'Grep', 'Glob'):
         return 'read'
     if name in ('Edit', 'Write', 'NotebookEdit'):
@@ -544,8 +559,14 @@ def tool_class(name, inp):
         return 'mcp'
     if name != 'Bash':
         return 'other'
-    words = bash_head(field(inp, 'command', str, '')).split()
+    head = bash_head(field(inp, 'command', str, ''))
+    words = head.split()
     first = words[0] if words else ''
+    if windows:
+        quoted = re.match(r'(["\'])(.*?)\1', head)
+        first = quoted.group(2) if quoted else first
+        if '/' in first or '\\' in first:
+            first = re.sub(r'\.exe$', '', re.split(r'[/\\]', first)[-1])
     if first == 'git':
         return 'read' if words[1:2] and words[1] in GIT_READ else 'bash_other'
     return 'read' if first in READ_VERBS else 'run' if first in RUN_VERBS else 'bash_other'
@@ -581,7 +602,7 @@ RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
 # Each stage table with its install day, oldest first; the first has none.
 STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED), (PLAN_EFFORT_FROM, RECOMMENDED))
 JSON_VERSION = 1
-CACHE_VERSION = 20
+CACHE_VERSION = 22
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
 GRIDS = {}  # account key -> (timestamps, minute resets) of its readings whose reset parses; report_data sets it first
@@ -1408,7 +1429,7 @@ def read_transcripts(root, since, now, stats):
 def load_json_dict(path):
     """The JSON object in the file at path, or None when it is missing, unreadable, nested too deep or not an object."""
     try:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             data = json.load(f)
     except (OSError, ValueError, RecursionError):  # open() raises ValueError for a path with a NUL in it.
         return None
@@ -1428,7 +1449,17 @@ def write_atomic(path, text):
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(text)
-        os.replace(temp, path)
+        if WINDOWS:  # a reader holding path open makes the replace fail for a moment
+            for attempt in range(5):
+                try:
+                    os.replace(temp, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.1)
+        else:
+            os.replace(temp, path)
     except OSError:
         try:
             os.unlink(temp)
@@ -1653,7 +1684,7 @@ def read_runs(log, stats, backfill):
 
 
 def git(project, *args):
-    p = subprocess.run(['git', '-C', project, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+    p = subprocess.run(['git', '-C', project, *args], capture_output=True, text=True, encoding='utf-8', timeout=GIT_TIMEOUT)
     if p.returncode != 0:
         raise OSError(p.stderr.strip())
     return p.stdout
@@ -1934,7 +1965,7 @@ def scan_events(path):
                         elif block.get('name') == 'Bash' and RUN_LOG in str(inp.get('command')):
                             events.append((timestamp, 'write', inp['command']))
                         elif (block.get('name') in ('Write', 'Edit') and isinstance(inp.get('file_path'), str)
-                              and any(folder in inp['file_path'] for folder in SPECS_AND_PLANS.values())):
+                              and any(folder in norm_path(inp['file_path']) for folder in SPECS_AND_PLANS.values())):
                             events.append((timestamp, 'wrote', inp['file_path']))
                         elif block.get('name') in (WRAP_UP, ASK_USER):
                             choices = (field(inp, 'actions', list, []) if block['name'] == WRAP_UP else
@@ -2027,7 +2058,8 @@ def bash_reads(command, home):
         elif words[:1] == ['cd'] and words[1:]:
             folder = os.path.join(folder or '', words[1])
         elif words[:1] and words[0] in FILE_READ_VERBS:
-            reads += [os.path.join(folder, word) if folder else word
+            # A word starting with / stays as written: Windows' join would put the cd's drive in front of it.
+            reads += [os.path.join(folder, word) if folder and not word.startswith('/') else word
                       for arg in words[1:] for word in loops.get(arg, [arg]) if not word.startswith('-')]
     return reads
 
@@ -2115,7 +2147,8 @@ def ledger_map(projects_root):
     label before the successor's first row whose target ties to the brief, through expand_home. The brief's .md paths
     are the runs from each word start (after whitespace, a quote, a backtick or =) to the next .md, spaces included,
     so the runs overlap. A target, a Bash command or an Edit or Write's file_path, ties when the brief holds it or it
-    holds one of those paths, so a relative path in the brief ties the absolute file_path ending with it."""
+    holds one of those paths, so a relative path in the brief ties the absolute file_path ending with it; both
+    are compared through norm_path."""
     mains, home = main_transcripts(projects_root), os.path.expanduser('~')
     started = briefed_map(projects_root, 'start')
     writes = [(timestamp, path, value) for path in mains for timestamp, kind, value in transcript_events(path)[0]
@@ -2125,12 +2158,13 @@ def ledger_map(projects_root):
         marker, first = HANDOFF_MARKER.match(first_user_text(successor)), file_usage(successor)['first']
         if marker is None or successor in started or first is None:
             continue
-        brief = expand_home(first_user_text(successor), home)
+        brief = norm_path(expand_home(first_user_text(successor), home))
         ledgers = re.findall(r'(?<![^\s\'"`=])(?=([^\s\'"`=][^\n]*?\.md))', brief)
         prefix = f'ledger:{marker.group()}'
         ties = [(timestamp, path) for timestamp, path, value in writes
                 if path != successor and timestamp < first and value.startswith(prefix)
-                and (value[len(prefix):] in brief or any(ledger in value[len(prefix):] for ledger in ledgers))]
+                for ledger_path in [norm_path(value[len(prefix):])]
+                if ledger_path in brief or any(ledger in ledger_path for ledger in ledgers)]
         if ties:
             timestamp, path = max(ties)
             found[successor] = (path, timestamp)
@@ -2553,7 +2587,7 @@ def read_pins(agents_dir):
     pins = {}
     for path in sorted(glob.glob(os.path.join(glob.escape(agents_dir), '*.md'))):
         try:
-            with open(path) as f:
+            with open(path, encoding='utf-8') as f:
                 fields = frontmatter(f.read())[0]
         except (OSError, ValueError):
             continue
@@ -2900,16 +2934,16 @@ def check_kits(run, path, end, dispatches):
         return problems
     main_reads = [file_path for main, main_end in chain_windows(path, end)
                   for time, file_path in read_calls(main) if in_window(time, None, main_end)]
-    if not any(p.endswith(KIT_RULES) for p in main_reads):
+    if not any(norm_path(p).endswith(KIT_RULES) for p in main_reads):
         problems.append(problem('kit_rules_unread', 'a kit ran but the kits rules file was never read'))
     subs = [d['sub'] for d in dispatches
             if d['kind'] == 'implement' and d['sub'] is not None]
     if field(run, 'path', str, None) == 'full' and not subs:
         return problems
-    read = {os.path.normpath(p) for p in main_reads + [p for sub in subs for _, p in read_calls(sub)]}
+    read = {norm_path(os.path.normpath(p)) for p in main_reads + [p for sub in subs for _, p in read_calls(sub)]}
     problems += [problem('kit_file_unread', f"kit {kit['name']}'s file {os.path.basename(f)} was read by no "
                                             'implementer', agent='implementer')
-                 for kit in run['kits'] for f in kit['files'] if os.path.normpath(f) not in read]
+                 for kit in run['kits'] for f in kit['files'] if norm_path(os.path.normpath(f)) not in read]
     return problems
 
 
@@ -3166,7 +3200,7 @@ def context_info(projects_root, now):
 def archive_line(run):
     """The information line on a schema 2 run's archive, or None when it's there with the run's Started: time."""
     try:
-        with open(os.path.expanduser(run['archive']), errors='replace') as f:
+        with open(os.path.expanduser(run['archive']), encoding='utf-8', errors='replace') as f:
             started = [line[len('Started:'):] for line in f if line.startswith('Started:')]
     except (OSError, ValueError):  # open() raises ValueError for a path with a NUL in it.
         return 'archive missing'
@@ -3463,8 +3497,8 @@ def skill_entries(events, main_events, run):
         source = SKILL_OUTCOMES.get(name)
         if source in ('spec', 'plan'):
             folder = SPECS_AND_PLANS[source]
-            outcome = next((value for t, k, value in main_events if k == 'wrote' and t > timestamp and folder in value),
-                           None)
+            outcome = next((value for t, k, value in main_events
+                            if k == 'wrote' and t > timestamp and folder in norm_path(value)), None)
         elif source == 'simplify':
             outcome = {k: run['simplify'][k] for k in ('applied', 'skipped')} if run else None
         elif source == 'failing_test':
@@ -4171,7 +4205,8 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
                     reverse=True):
         for p, _ in chain_paths(spans[i][0]):
             holds.setdefault(p, []).append(records[i])
-    named = [r['spec'] for r in records if r['spec'] is not None]
+    named = [(norm_path(r['spec']['project']) + '/', '/' + norm_path(r['spec']['path']), r['spec'])
+             for r in records if r['spec'] is not None]
 
     def session_goal(path):
         """The transcript's last goal line, else its brief's when a start_session call or a ledger handoff started it,
@@ -4189,8 +4224,9 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
             spec = holds[path][0]['spec'] if path in holds else None
             if spec is None:
                 spec = next((s for _, kind, value in reversed(transcript_events(path)[0]) if kind == 'wrote'
-                             for s in named if value.startswith(s['project'] + '/')
-                             and value.endswith('/' + s['path'])), None)
+                             for wrote in [norm_path(value)]
+                             for project, suffix, s in named if wrote.startswith(project) and wrote.endswith(suffix)),
+                            None)
             if spec is not None:
                 return spec
             path = starter_map(projects_root).get(path, (None,))[0]
@@ -4297,6 +4333,28 @@ def read_state(folder):
     return {'version': STATE_VERSION, 'id': os.urandom(8).hex(), 'sequence': 0, 'units': {}}
 
 
+def lock_exclusive(fd):
+    """Wait for an exclusive lock on the open file fd: a flock off Windows, else a lock on its first byte, retried
+    since msvcrt's blocking lock gives up after about 10 seconds."""
+    if not WINDOWS:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    os.lseek(fd, 0, 0)
+    while True:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            return
+        except OSError:
+            pass
+
+
+def unlock(fd):
+    """Release lock_exclusive's lock on fd: the first byte on Windows; off Windows closing fd releases the flock."""
+    if WINDOWS:
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 def changed_units(data, cursor, folder):
     """data with only the runs and sessions whose key's entries changed since the export that gave cursor, the keys
     removed since and a new cursor, after recording this export in folder's state and pruning the parse cache of
@@ -4304,8 +4362,10 @@ def changed_units(data, cursor, folder):
     cursor naming another state, or a sequence it hasn't reached, counts as 0: everything."""
     os.makedirs(folder, mode=0o700, exist_ok=True)
     fd = os.open(os.path.join(folder, 'state.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_exclusive(fd)
+        locked = True
         state = read_state(folder)
         old, n = state['sequence'], state['sequence'] + 1
         cursor_id, _, seq = cursor.partition(':')
@@ -4331,7 +4391,11 @@ def changed_units(data, cursor, folder):
                 except OSError:
                     pass
     finally:
-        os.close(fd)
+        try:
+            if locked:
+                unlock(fd)
+        finally:
+            os.close(fd)
     removed = {'run': [], 'session': []}
     if since:
         for key, unit in units.items():
@@ -4546,6 +4610,9 @@ def render_html(data):
 
 def main():
     global CACHE_DIR
+    if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
+    if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
+    if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split('\n', 2)[2])
     ap.add_argument('--since', help='YYYY-MM-DD')

@@ -2,25 +2,45 @@
 
 Run with: /usr/bin/python3 -I tests/test_wave.py
 """
+import importlib.util
+import inspect
 import json
+import ntpath
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The script sits in ../scripts in the repo and in .. once installed to ~/.claude/scripts/tests.
 SCRIPTS_DIR = os.path.join(HERE, '..', 'scripts') if os.path.isdir(os.path.join(HERE, '..', 'scripts')) else os.path.join(HERE, '..')
 SCRIPT = os.path.join(SCRIPTS_DIR, 'wave.py')
-PYTHON = '/usr/bin/python3'
+PYTHON = sys.executable
+
+
+# Copied from tests/test_report.py, since tests can't import each other: keep them the same.
+def load(path):
+    """The script at path loaded as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+W = load(SCRIPT)
+
 
 # Copied from tests/test_failing_check.py, since tests can't import each other: keep them the same.
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 
 def git(cwd, *args):
-    return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True, env=CLEAN_ENV).stdout
+    return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True, encoding='utf-8',
+                          env=CLEAN_ENV).stdout
 
 
 def make_repo(path):
@@ -59,7 +79,7 @@ class Wave(unittest.TestCase):
 
     def run_script(self, args, cwd=None):
         p = subprocess.run([PYTHON, '-I', SCRIPT, *args], cwd=cwd or self.repo, capture_output=True, text=True,
-                           env=CLEAN_ENV, timeout=60)
+                           encoding='utf-8', env=CLEAN_ENV, timeout=60)
         self.last_rc = p.returncode
         self.last_stderr = p.stderr
         return json.loads(p.stdout) if p.stdout.strip() else None
@@ -102,7 +122,7 @@ class Wave(unittest.TestCase):
             path = self.task_path(n)
             self.assertEqual(git(path, 'rev-parse', 'HEAD').strip(), base)
             self.assertEqual(git(path, 'symbolic-ref', '--short', 'HEAD').strip(), f'main-task-{n}')
-            self.assertTrue(os.path.islink(os.path.join(path, 'deps')))
+            self.assertTrue(W.is_link(os.path.join(path, 'deps')))
             self.assertTrue(os.path.isfile(os.path.join(path, 'deps', 'lib.txt')))
             self.assertEqual(git(path, 'status', '--porcelain', '--untracked-files=all'), '')  # the link is excluded
 
@@ -141,6 +161,37 @@ class Wave(unittest.TestCase):
         self.assertIn('detached', self.last_stderr)
         self.assertEqual(self.worktrees(), 1)
 
+    def test_a_path_on_another_drive_is_a_usage_error(self):
+        wave = W
+        on_d = ValueError("path is on mount 'D:', start on mount 'C:'")  # what Windows' relpath raises
+        with mock.patch.object(wave.os.path, 'relpath', side_effect=on_d):
+            with self.assertRaisesRegex(wave.UsageError, 'is not inside the repo'):
+                wave.repo_relative(self.repo, os.path.join(self.root, 'deps'), '--link')
+
+    def test_a_drive_relative_or_rooted_link_is_refused_on_windows(self):
+        # Python 3.13+ on Windows: ntpath rules, and a rooted path with no drive is not absolute.
+        wave = W
+        path = types.SimpleNamespace(normpath=ntpath.normpath, splitdrive=ntpath.splitdrive,
+                                     isabs=lambda p: ntpath.isabs(p) and bool(ntpath.splitdrive(p)[0]))
+        with mock.patch.object(wave, 'os', types.SimpleNamespace(path=path, sep='\\')):
+            for rel in ('D:deps', '\\deps', '/deps'):
+                with self.subTest(rel=rel):
+                    with self.assertRaisesRegex(wave.UsageError, 'is not inside the repo'):
+                        wave.repo_relative(self.repo, rel, '--link')
+                    self.assertFalse(wave.inside(rel))
+            self.assertTrue(wave.inside('deps'))
+
+    def test_the_link_helpers_match_failing_test_check(self):
+        wave, checker = W, load(os.path.join(SCRIPTS_DIR, 'failing-test-check.py'))
+        for name in ('repo_relative', 'add_links', 'make_link', 'is_junction', 'is_link', 'remove_link'):
+            self.assertEqual(inspect.getsource(getattr(wave, name)), inspect.getsource(getattr(checker, name)), name)
+        lines = []
+        for module in (wave, checker):
+            with open(module.__file__, encoding='utf-8') as f:
+                lines.append([line for line in f.read().splitlines() if line.startswith('WINDOWS = ')])
+        self.assertEqual(lines[0], ["WINDOWS = os.name == 'nt'"])
+        self.assertEqual(lines[0], lines[1])
+
     def test_start_refuses_a_tracked_link_before_creating_anything(self):
         base = self.head()
         self.assertIsNone(self.run_script(['start', '--base', base, '--link', 'README', '3', '4']))
@@ -151,7 +202,7 @@ class Wave(unittest.TestCase):
     def test_start_with_a_repeated_link_makes_one_link(self):
         out = self.run_script(['start', '--base', self.head(), '--link', 'deps', '--link', 'deps', '3'])
         self.assertEqual(self.last_rc, 0)
-        self.assertTrue(os.path.islink(os.path.join(out['tasks'][0]['path'], 'deps')))
+        self.assertTrue(W.is_link(os.path.join(out['tasks'][0]['path'], 'deps')))
 
     def test_start_from_another_folder_with_repo(self):
         base = self.head()
@@ -240,6 +291,56 @@ class Wave(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.repo, 'deps', 'lib.txt')))
         self.assertEqual(self.worktrees(), 1)
         self.assertFalse(os.path.lexists(self.task_path(3)))
+
+    def test_a_link_start_stopped_after_is_still_excluded_so_finish_unlinks_it(self):
+        # deps/lib.txt is already in the copy through the deps link, so add_links refuses it after making deps.
+        self.run_script(['start', '--base', self.head(), '--link', 'deps', '--link', 'deps/lib.txt', '3'])
+        self.assertEqual(self.last_rc, 1)
+        self.assertTrue(W.is_link(os.path.join(self.task_path(3), 'deps')))
+        with open(os.path.join(self.repo, '.git', 'info', 'exclude'), encoding='utf-8') as f:
+            self.assertIn('/deps', f.read().splitlines())
+        self.edit(3, 'three.txt', 'three\n')
+        self.run_script(['merge', '3'])
+        self.run_script(['finish', '3'])
+        self.assertEqual(self.last_rc, 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, 'deps', 'lib.txt')))
+        self.assertFalse(os.path.lexists(self.task_path(3)))
+
+    def test_finish_with_a_stale_exclude_line_still_finishes(self):
+        self.wave(3)
+        self.edit(3, 'three.txt', 'three\n')
+        self.run_script(['merge', '3'])
+        write(os.path.join(self.repo, '.git', 'info', 'exclude'), '/gone\n')
+        out = self.run_script(['finish', '3'])
+        self.assertEqual(self.last_rc, 0)
+        self.assertEqual([r['task'] for r in out['removed']], [3])
+        self.assertEqual(self.worktrees(), 1)
+
+    def test_finish_leaves_an_ignored_folder_that_is_no_link_to_worktree_remove(self):
+        self.wave(3)
+        self.edit(3, 'three.txt', 'three\n')
+        self.run_script(['merge', '3'])
+        write(os.path.join(self.task_path(3), 'build', 'out.txt'), 'out\n')
+        write(os.path.join(self.repo, '.git', 'info', 'exclude'), '/build\n')
+        out = self.run_script(['finish', '3'])
+        self.assertEqual(self.last_rc, 0)
+        self.assertEqual([r['task'] for r in out['removed']], [3])
+        self.assertFalse(os.path.lexists(self.task_path(3)))
+
+    def test_finish_leaves_links_outside_the_worktree_that_exclude_lines_name(self):
+        self.wave(3)
+        self.edit(3, 'three.txt', 'three\n')
+        self.run_script(['merge', '3'])
+        outside = os.path.join(self.root, 'outside')
+        sibling = os.path.join(self.repo, '.worktrees', 'sibling')
+        for link in (outside, sibling):
+            W.make_link(os.path.join(self.repo, 'deps'), link)
+        write(os.path.join(self.repo, '.git', 'info', 'exclude'), '/%s\n/../sibling\n' % outside)
+        out = self.run_script(['finish', '3'])
+        self.assertEqual(self.last_rc, 0)
+        self.assertEqual([r['task'] for r in out['removed']], [3])
+        for link in (outside, sibling):
+            self.assertTrue(W.is_link(link), link)
 
     def test_finish_refuses_an_unmerged_branch_and_removes_nothing(self):
         self.wave(3, 4)

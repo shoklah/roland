@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,8 +15,18 @@ ROOT = os.path.join(HERE, '..')
 AGENTS_DIR = os.path.join(ROOT, 'agents')
 REPORTER = os.path.join(ROOT, 'scripts', 'workflow-report.py')
 # Copied from tests/test_report.py, since tests can't import each other: keep them the same.
-PYTHON = '/usr/bin/python3'
+PYTHON = sys.executable
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
+
+# Copied from tests/test_report.py, since tests can't import each other: keep them the same.
+def load(path):
+    """The script at path loaded as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 READ_FIRST = 'with the Read tool, in parts by offset when'
 GUIDELINES = 'andrej-karpathy-skills:karpathy-guidelines'
@@ -92,9 +103,7 @@ class AgentFiles(unittest.TestCase):
                 self.assertTrue(body.strip())
 
     def test_rule_readers_match_the_reporter(self):
-        spec = importlib.util.spec_from_file_location('reporter', REPORTER)
-        reporter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(reporter)
+        reporter = load(REPORTER)
         readers = {name for name in ROLES if READ_FIRST in frontmatter(read(os.path.join('agents', name + '.md')))[1]}
         self.assertEqual(reporter.RULES_READERS, readers)
 
@@ -114,8 +123,8 @@ class AgentFiles(unittest.TestCase):
         self.assertIn('`Verdicts: fixed=N not_proportionate=N open=N`', body)
 
     def schema_categories(self):
-        out = subprocess.run([PYTHON, '-I', REPORTER, '--schema'], capture_output=True, text=True, check=True,
-                             env=CLEAN_ENV, timeout=60)
+        out = subprocess.run([PYTHON, '-I', REPORTER, '--schema'], capture_output=True, text=True,
+                             encoding='utf-8', check=True, env=CLEAN_ENV, timeout=60)
         return json.loads(out.stdout)['category_list']
 
     def test_reviewers_carry_their_areas_category_list(self):

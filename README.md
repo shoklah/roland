@@ -251,7 +251,7 @@ install.py       the installer
 
 ## Requirements
 
-- macOS or Linux, with Python 3.9 or later at `/usr/bin/python3`. Everything is standard library, run as `/usr/bin/python3 -I`.
+- macOS or Linux, with Python 3.9 or later at `/usr/bin/python3`. Everything is standard library, run as `/usr/bin/python3 -I`. Native Windows works too, under Git Bash: see [Windows](#windows).
 - Claude Code, with access to the models named in `agents/*.md`. The `CLAUDE.md` section reads usage with `mcp__ccd_session_mgmt__get_usage` and starts sessions with `start_session`, which are tools of the Claude desktop app's Code tab; elsewhere, adapt those lines. If yours differ, edit the `model:` and `effort:` lines there, the role table in `tests/test_workflow_files.py`, and the stage table in `claude-md/agentic-workflow.md`.
 - The [superpowers](https://github.com/obra/superpowers) skills. The startup hook reads `~/.claude/skills/using-superpowers/SKILL.md`; a plugin install puts the skill elsewhere, so link it there or change the path in `hooks/session-start-superpowers.sh`.
 - The `karpathy-guidelines` skill, from the [andrej-karpathy-skills](https://github.com/forrestchang/andrej-karpathy-skills) plugin marketplace, added as `karpathy-skills` so it sits at `~/.claude/plugins/marketplaces/karpathy-skills/`. If yours lives elsewhere, change the path in the same hook.
@@ -310,6 +310,20 @@ Before you rely on the dispatch hook, replay past dispatches to see what it woul
 /usr/bin/python3 -I tools/replay_dispatches.py
 ```
 
+### Windows
+
+The workflow also runs on native Windows under Git Bash, the shell Claude Code uses there. Install Git for Windows and Python 3.9 or later from python.org, then run each step above, and the suite, from Git Bash with `py -3 -I` in place of `/usr/bin/python3 -I`. Run the installer with the Python the hooks should use: it writes that interpreter's path wherever a hook command or a copied text file (the section, agents, skills, docs and the startup hook) names `/usr/bin/python3`. Python scripts are copied unchanged.
+
+- The installer writes under your profile folder, the home Claude Code uses, and stops if `HOME` names another folder.
+- `hooks` also sets `CLAUDE_CODE_USE_POWERSHELL_TOOL` to `"0"` in `settings.json`'s `env`, unless it is already set, since the workflow's commands are bash. That turns the PowerShell tool off for every session on the machine; to turn it back on, set it to `"1"` there, which `hooks` then leaves as it is.
+- If Claude Code can't find Git Bash, set `CLAUDE_CODE_GIT_BASH_PATH` to its `bash.exe`, such as `C:\Program Files\Git\bin\bash.exe`.
+- The commit guard entry you copy from `tests/settings-snippet.json` takes your Python's path in place of `/usr/bin/python3`, with `/` separators and in double quotes if it holds a space, and keep `$HOME`.
+- After moving or upgrading Python, re-run the install steps and update the Python in `settings.json`'s hook commands by hand: `hooks` leaves an entry it already finds as it is.
+- Turn long paths on, since wave worktrees nest deeply: run `git config --global core.longpaths true`, and enable Windows long paths, which the python.org installer offers on its last screen. The scripts change no git or system setting themselves.
+- `--link` makes a directory junction for a folder, and a hard link, else a copy, for a file.
+- To link a folder, such as the superpowers skill into `~/.claude/skills/`, make a directory junction from Command Prompt with `mklink /J <link> <target>`, which needs no Developer Mode; Git Bash's `ln -s` copies the folder instead.
+- Windows is tested on GitHub Actions (see [Tests](#tests)) but hasn't yet been tried in a live Claude Code session. Reports are welcome.
+
 ## Rolling back
 
 `snapshot` copies `settings.json`, `CLAUDE.md` and `hooks/` into `~/.agents/backups/<YYYY-MM-DD-HHMM>-workflow/` and prints the path. To undo everything, pass that path back:
@@ -326,7 +340,7 @@ Rollback restores what the snapshot holds. It removes every file the installer c
 for t in tests/test_*.py; do /usr/bin/python3 -I "$t" || break; done
 ```
 
-The tests run the real scripts as subprocesses against temp folders whose paths contain spaces. They may read the real `~/.claude` but never write to it. One test runs the startup hook against your real `~/.claude` to check its output stays under Claude Code's 10,000-character cap. It fails if `using-superpowers` or `karpathy-guidelines` isn't installed where the hook looks, and it's skipped on CI. GitHub Actions runs the same loop on macOS on every push and pull request.
+The tests run the real scripts as subprocesses against temp folders whose paths contain spaces. They may read the real `~/.claude` but never write to it. One test runs the startup hook against your real `~/.claude` to check its output stays under Claude Code's 10,000-character cap. It fails if `using-superpowers` or `karpathy-guidelines` isn't installed where the hook looks, and it's skipped on CI. GitHub Actions runs the same loop on macOS on every push and pull request, and every test file on `windows-latest` under Git Bash, with `python -I` from `setup-python`, failing at the end if any did.
 
 ## Not yet confirmed live
 

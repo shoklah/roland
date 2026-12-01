@@ -16,6 +16,10 @@ import os
 import re
 import sys
 
+WINDOWS = os.name == 'nt'
+# Copied from scripts/workflow-report.py, since hooks can't import it: keep them the same.
+MSYS_DRIVE = re.compile(r'^/([A-Za-z])(?=/|$)')  # a Git Bash path's drive, as /c in /c/Users
+
 # Copied from scripts/workflow-report.py, since hooks can't import it: keep them the same.
 WRAP_UP = 'mcp__ccd_turn__wrap_up'
 START_SESSION = 'mcp__ccd_session__start_session'
@@ -132,12 +136,27 @@ def latest_and_threshold(path):
     return latest, threshold
 
 
+# Copied from hooks/guard-main-commit.py: keep them the same.
+def native_drive(path):
+    """path with a leading Git Bash drive (/c) as C: on Windows, and a bare /c as the root C:/ (C: alone is the
+    drive's current folder), so it resolves like the native path; unchanged elsewhere."""
+    if not WINDOWS:
+        return path
+    return MSYS_DRIVE.sub(lambda drive: drive.group(1).upper() + (':' if drive.end() < len(path) else ':/'), path)
+
+
 def main():
+    if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
+    if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
+    if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
     try:
         payload = json.load(sys.stdin.buffer)
         if payload.get('stop_hook_active') is True or not isinstance(payload.get('transcript_path'), str):
             return
-        latest, threshold = latest_and_threshold(payload['transcript_path'])
+        path = payload['transcript_path']
+        if WINDOWS:  # C:\x\session.jsonl and /c/x/session.jsonl both read as C:/x/session.jsonl
+            path = native_drive(path.replace('\\', '/'))
+        latest, threshold = latest_and_threshold(path)
         if latest > threshold:
             reason = (COMPACT_REASON if latest >= COMPACT_AT else CAP_REASON).format(latest // 1000)
             # Unbuffered, so a closed pipe fails here and not as a nonzero exit while Python shuts down.

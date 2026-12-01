@@ -20,3 +20,30 @@ jobs:
             echo "== $t"
             /usr/bin/python3 -I "$t" || exit 1
           done
+
+  windows:
+    # Native Windows under Git Bash, the shell Claude Code runs there; Python from setup-python, as Windows has none.
+    runs-on: windows-latest
+    # Without a limit a hung test holds the runner for GitHub's 6-hour default.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Show Python
+        run: python --version
+      - name: Run the suite
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.test
+          # Every file runs, so one run shows every Windows failure; the step fails at the end if any did.
+          failed=0
+          for t in tests/test_*.py; do
+            echo "== $t"
+            python -I "$t" || failed=1
+          done
+          exit $failed

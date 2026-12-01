@@ -16,7 +16,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOK = os.path.join(HERE, '..', 'hooks', 'guard-agent-dispatch.py')
-PYTHON = '/usr/bin/python3'
+WINDOWS = os.name == 'nt'
+PYTHON = sys.executable if WINDOWS else '/usr/bin/python3'  # Windows has no /usr/bin/python3.
 MISSING_TYPE = '(missing)'
 MAX_DESCRIPTIONS = 20
 SUBAGENT_FOLDER = '/subagents/'  # As in the hook, which finds a subagent's session transcript by this folder.
@@ -112,6 +113,9 @@ def replay(root):
 
 
 def main():
+    if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
+    if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
+    if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
     parser = argparse.ArgumentParser(description='Replay past Agent dispatches through the dispatch hook.')
     parser.add_argument('--projects', default=os.path.expanduser('~/.claude/projects'), help='transcript folder')
     args = parser.parse_args()

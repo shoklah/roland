@@ -5,19 +5,24 @@ Run with: /usr/bin/python3 -I tests/test_report.py
 import datetime
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The script sits in ../scripts in the repo and in .. once installed to ~/.claude/scripts/tests.
 SCRIPTS_DIR = os.path.join(HERE, '..', 'scripts') if os.path.isdir(os.path.join(HERE, '..', 'scripts')) else os.path.join(HERE, '..')
 SCRIPT = os.path.join(SCRIPTS_DIR, 'workflow-report.py')
-PYTHON = '/usr/bin/python3'
+PYTHON = sys.executable
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 NOW = '2026-11-07T12:00:00Z'  # a Saturday; its week started Sunday 2026-11-01 07:00 UTC
 OVER_CAP = {'input_tokens': 300_001, 'output_tokens': 1}  # the usage of one call past CONTEXT_CAP
@@ -34,10 +39,20 @@ PLAN_EFFORT_FROM = '2026-11-23'  # CHANGE_DAYS['claude-workflow#67'] in scripts/
 LEAN_START_FROM = '2026-11-29'  # CHANGE_DAYS['claude-workflow#72'] in scripts/workflow-report.py: keep them the same.
 
 
-# Copied from scripts/workflow-report.py's unit_key, since tests can't import the script: keep them the same.
+# Copied from scripts/workflow-report.py's unit_key, so the tests compute keys apart from the script: keep them the same.
 def key(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
 
+
+def load(path):
+    """The script at path loaded as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+REPORTER = load(SCRIPT)  # for tests that call the reporter's functions
 
 ADVISOR = {'type': 'advisor_message', 'model': 'claude-fable-5-1', 'input_tokens': 70000, 'output_tokens': 1600,
            'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
@@ -159,6 +174,17 @@ PAIR = {'built': 'xhigh', 'plans': [
     {'effort': 'xhigh', 'path': '/p/docs/plan.md', 'agent_id': 'a2', 'lines': 320, 'tasks': 3, 'questions': 1}]}
 
 
+# A process holding state.lock's first byte the way the reporter does on Windows, for 2 seconds.
+HOLD_LOCK = """import msvcrt, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
+msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+print('locked', flush=True)
+time.sleep(2)
+os.lseek(fd, 0, 0)
+msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+"""
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix='workflow report test '))
@@ -202,7 +228,7 @@ class Report(unittest.TestCase):
             if date:
                 env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
             return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, text=True,
-                                  env=env).stdout.strip()
+                                  encoding='utf-8', env=env).stdout.strip()
 
         def change(name, message, date=None, text=None):
             with open(os.path.join(repo, name), 'a') as f:
@@ -226,7 +252,8 @@ class Report(unittest.TestCase):
                 '--accounts', os.path.join(self.root, 'accounts.json'), *args]
 
     def report_process(self, *args, env=CLEAN_ENV):
-        return subprocess.run(self.report_args(*args), capture_output=True, text=True, env=env, timeout=60)
+        return subprocess.run(self.report_args(*args), capture_output=True, text=True, encoding='utf-8', env=env,
+                              timeout=60)
 
     def run_report(self, *args, env=CLEAN_ENV):
         p = self.report_process(*args, env=env)
@@ -344,6 +371,20 @@ class Report(unittest.TestCase):
         for mode in (('--json',), ('--health',), ('--brief',)):
             self.assertNotIn(ORG_A, self.run_report(*mode))
         self.assertNotIn(ORG_A, self.html())
+
+    def test_brief_and_health_print_under_a_latin1_locale(self):
+        env = dict(CLEAN_ENV, LC_ALL='en_US.ISO8859-1', LANG='en_US.ISO8859-1')
+        probe = subprocess.run([PYTHON, '-X', 'utf8=0', '-I', '-c', 'import sys; print(sys.stdout.encoding)'],
+                               capture_output=True, text=True, encoding='utf-8', env=env)
+        if probe.stdout.strip().lower() in ('utf-8', 'utf8'):
+            self.skipTest('no en_US.ISO8859-1 locale here: Python falls back to UTF-8')
+        # ≈ is in neither Latin-1 nor cp1252; the session's file name reaches both modes' first warning.
+        self.session([asst('m')], sid='sess-≈')
+        for mode in ('--health', '--brief'):
+            args = self.report_args(mode)
+            p = subprocess.run([args[0], '-X', 'utf8=0', *args[1:]], capture_output=True, env=env, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr.decode('utf-8', 'replace'))
+            self.assertIn('sess-≈.jsonl', p.stdout.decode('utf-8'))
 
     def test_json_lists_each_account_with_its_label_plan_and_fable_limit(self):
         with open(os.path.join(self.root, 'accounts.json'), 'w') as f:
@@ -665,6 +706,12 @@ class Report(unittest.TestCase):
         self.assertEqual(sorted(set(schema) - set(run_record())),
                          ['archive', 'categories', 'category_list', 'goal', 'headline', 'kit_check_runs', 'kit_checks',
                           'kits', 'offers', 'plan', 'plan_pair', 'schema', 'spec', 'started', 'steps', 'waves'])
+
+    def test_schema_prints_with_stdin_closed(self):
+        p = subprocess.run(['sh', '-c', '"$@" <&-', 'sh', *self.report_args('--schema')], capture_output=True,
+                           text=True, encoding='utf-8', env=CLEAN_ENV, timeout=60)
+        self.assertEqual((p.returncode, p.stderr), (0, ''))
+        self.assertIn('plan_pair', json.loads(p.stdout))
 
     def test_schema_lists_the_schema_2_fields_and_outcomes(self):
         schema = json.loads(self.run_report('--schema'))
@@ -1025,8 +1072,10 @@ class Report(unittest.TestCase):
 
     def test_html_defaults_to_the_home_dashboard_path(self):
         os.makedirs(os.path.join(self.root, '.claude'))
-        page = os.path.join(self.root, '.claude', 'workflow-dashboard.html')
-        self.assertEqual(self.run_report('--html', env=dict(CLEAN_ENV, HOME=self.root)), f'Wrote {page}\n')
+        with mock.patch.dict(os.environ, HOME=self.root, USERPROFILE=self.root):
+            page = os.path.expanduser('~/.claude/workflow-dashboard.html')  # the reporter's --html default
+        self.assertEqual(self.run_report('--html', env=dict(CLEAN_ENV, HOME=self.root, USERPROFILE=self.root)),
+                         f'Wrote {page}\n')
         with open(page, encoding='utf-8') as f:
             self.assertTrue(f.read().startswith('<!DOCTYPE html>'))
 
@@ -3497,6 +3546,14 @@ class HealthCheck(Report):
                              rows=[self.shell('cat "$HOME/.claude/docs/kits.md"'), self.shell(command)])
                 self.assertEqual(self.kit_kinds(), [])
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: Git Bash /c/ paths and backslash paths name native files')
+    def test_a_git_bash_kit_read_counts_on_windows(self):
+        kits = [dict(self.KITS[0], files=['C:\\Users\\me\\.claude\\kits\\standin\\guidance.md'])]
+        rows = [self.read('C:\\Users\\me\\.claude\\docs\\kits.md'),
+                self.shell('cat /c/Users/me/.claude/kits/standin/guidance.md')]
+        self.kit_run(reads=(), implementer=(), rows=rows, kits=kits)
+        self.assertEqual(self.kit_kinds(), [])
+
     def test_a_bash_command_that_reads_no_file_counts_for_nothing(self):
         guidance = os.path.join(os.path.expanduser('~'), '.claude', 'kits', 'standin', 'guidance.md')
         kits = [dict(self.KITS[0], files=[guidance])]
@@ -4308,7 +4365,7 @@ class HealthCheck(Report):
         self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
         self.session([user('Handoff 1: go on\nLedger: ~/.claude/workflow-archive/run.md', ts=self.ts())],
                      project='proj', sid='bbbb')
-        data = json.loads(self.run_report('--json', env=dict(CLEAN_ENV, HOME=home)))
+        data = json.loads(self.run_report('--json', env=dict(CLEAN_ENV, HOME=home, USERPROFILE=home)))
         by = {os.path.basename(s['file']): s['started_by'] for s in data['sessions']}
         self.assertEqual(by['bbbb.jsonl']['how'], 'handoff')
 
@@ -4318,7 +4375,7 @@ class HealthCheck(Report):
         self.session([self.ledger_write(path=ledger)], project='proj', sid='aaaa')
         self.session([user('Handoff 1: go on\n- Ledger: `~/.claude/workflow-archive/run.md`', ts=self.ts())],
                      project='proj', sid='bbbb')
-        data = json.loads(self.run_report('--json', env=dict(CLEAN_ENV, HOME=home)))
+        data = json.loads(self.run_report('--json', env=dict(CLEAN_ENV, HOME=home, USERPROFILE=home)))
         by = {os.path.basename(s['file']): s['started_by'] for s in data['sessions']}
         self.assertEqual(by['bbbb.jsonl']['how'], 'handoff')
 
@@ -4471,6 +4528,15 @@ class HealthCheck(Report):
         self.session([self.says('ok'), self.record_write('c0ffee01')], project='proj', sid='rr')
         self.records([run_record(head='c0ffee01', schema=8, spec=self.SPEC)])
         self.assertEqual(self.by_file('spec'), {'ww.jsonl': self.SPEC, 'rr.jsonl': self.SPEC})
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: a backslash is a path separator')
+    def test_a_backslash_spec_write_ties_the_session_spec(self):
+        spec = {'project': 'C:/Users/me/proj', 'path': 'docs/superpowers/specs/x-design.md'}
+        self.session([self.writes('C:\\Users\\me\\proj\\docs\\superpowers\\specs\\x-design.md')], project='proj',
+                     sid='ww')
+        self.session([self.says('ok'), self.record_write('c0ffee01')], project='proj', sid='rr')
+        self.records([run_record(head='c0ffee01', schema=8, spec=spec)])
+        self.assertEqual(self.by_file('spec'), {'ww.jsonl': spec, 'rr.jsonl': spec})
 
     def test_json_a_started_session_takes_its_starters_spec(self):
         self.session(self.handoff('Build B, in full', result='Proposed task_id: t1') + [self.record_write('c0ffee01')],
@@ -5012,9 +5078,13 @@ class HealthCheck(Report):
         self.assertFalse(os.path.exists(os.path.join(self.root, 'cache')))
         self.assertEqual(self.outputs(), plain)  # cold
         self.assertEqual(self.outputs(), plain)  # warm
-        folder = os.path.join(self.root, 'cache')
-        self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
-        self.assertTrue(os.listdir(os.path.join(folder, 'transcripts')))
+        self.assertTrue(os.listdir(os.path.join(self.root, 'cache', 'transcripts')))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows keeps no mode bits on a folder')
+    def test_the_cache_folder_is_private(self):
+        self.cache_fixture()
+        self.json()
+        self.assertEqual(os.stat(os.path.join(self.root, 'cache')).st_mode & 0o777, 0o700)
 
     def test_a_grown_transcript_is_read_again(self):
         self.cache_fixture()
@@ -5390,6 +5460,98 @@ class HealthCheck(Report):
             self.assertEqual((p.returncode, p.stdout), (2, ''))
             self.assertIn('--changed-since', p.stderr)
             self.assertNotIn('unrecognized', p.stderr)  # the refusal is the option's own, not argparse's
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: msvcrt byte locks on state.lock')
+    def test_changed_since_waits_for_a_held_lock(self):
+        self.session([asst('a', ts=self.ts())], project='proj')
+        folder = os.path.join(self.root, 'cache')
+        os.makedirs(folder)
+        holder = subprocess.Popen([PYTHON, '-c', HOLD_LOCK, os.path.join(folder, 'state.lock')],
+                                  stdout=subprocess.PIPE, text=True, encoding='utf-8')
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), 'locked')
+            start = time.monotonic()
+            p = self.report_process('--json', '--changed-since', '0')
+            elapsed = time.monotonic() - start
+        finally:
+            holder.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertGreaterEqual(elapsed, 1.5)
+        self.assertIn('cursor', json.loads(p.stdout))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: msvcrt byte locks on state.lock')
+    def test_two_exports_at_once_both_finish(self):
+        self.session([asst('a', ts=self.ts())], project='proj')
+        args = self.report_args('--json', '--changed-since', '0')
+        runs = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                                 env=CLEAN_ENV) for _ in range(2)]
+        for run in runs:
+            _, err = run.communicate(timeout=60)
+            self.assertEqual(run.returncode, 0, err)
+        with open(os.path.join(self.root, 'cache', 'state.json'), encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['sequence'], 2)
+
+
+class WindowsPaths(unittest.TestCase):
+    R = REPORTER
+
+    def test_norm_path_is_identity_off_windows(self):
+        self.assertEqual(self.R.norm_path('C:\\A/b', windows=False), 'C:\\A/b')
+        self.assertEqual(self.R.norm_path('/c/x', windows=False), '/c/x')
+
+    def test_norm_path_on_windows(self):
+        for path in ('C:\\Users\\Me\\repo', '/c/Users/me/repo', 'c:/users/ME/repo'):
+            with self.subTest(path=path):
+                self.assertEqual(self.R.norm_path(path, windows=True), 'c:/users/me/repo')
+        self.assertEqual(self.R.norm_path('/c', windows=True), 'c:')
+        self.assertEqual(self.R.norm_path('/cd/x', windows=True), '/cd/x')
+
+    def test_windows_interpreter_path_reads_as_run(self):
+        for command in ('"C:/Program Files/Python313/python.exe" -I x.py', 'C:\\Py\\python.exe -I x.py'):
+            with self.subTest(command=command):
+                self.assertEqual(self.R.tool_class('Bash', {'command': command}, windows=True), 'run')
+        self.assertEqual(self.R.tool_class('Bash', {'command': '/bin/ls'}, windows=False), 'bash_other')
+
+
+class WindowsLocking(unittest.TestCase):
+    R = REPORTER
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: an open file blocks its replace')
+    def test_write_atomic_retries_while_a_reader_holds_the_file(self):
+        root = tempfile.mkdtemp(prefix='workflow report test ')
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        path = os.path.join(root, 'held.txt')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('old')
+        reader = open(path, encoding='utf-8')
+        timer = threading.Timer(0.15, reader.close)
+        timer.start()
+        try:
+            self.R.write_atomic(path, 'new')
+        finally:
+            timer.join()
+            reader.close()
+        with open(path, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'new')
+
+    def test_an_export_stopped_while_waiting_for_the_lock_unlocks_nothing_and_closes_it(self):
+        root = tempfile.mkdtemp(prefix='workflow report test ')
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+
+        def unlock(fd, mode, nbytes):  # as msvcrt does for a byte this process never locked
+            raise PermissionError(13, 'Permission denied')
+
+        def interrupted(fd):
+            raise KeyboardInterrupt
+
+        fake = mock.Mock(LK_UNLCK=0, locking=mock.Mock(side_effect=unlock))
+        with mock.patch.object(self.R, 'WINDOWS', True), mock.patch.object(self.R, 'msvcrt', fake, create=True), \
+                mock.patch.object(self.R, 'lock_exclusive', interrupted), \
+                mock.patch.object(self.R.os, 'close', wraps=os.close) as close:
+            with self.assertRaises(KeyboardInterrupt):
+                self.R.changed_units({'runs': [], 'sessions': []}, '0', root)
+        fake.locking.assert_not_called()
+        close.assert_called_once()
 
 
 if __name__ == '__main__':

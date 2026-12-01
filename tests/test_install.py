@@ -2,21 +2,40 @@
 
 Run with: /usr/bin/python3 -I tests/test_install.py
 """
+import importlib.util
+import inspect
 import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
 INSTALL = os.path.join(ROOT, 'install.py')
-PYTHON = '/usr/bin/python3'
+PYTHON = sys.executable
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 TEMP_ROOT = os.path.realpath(tempfile.gettempdir())
+
+
+# Copied from tests/test_report.py, since tests can't import each other: keep them the same.
+def load(path):
+    """The script at path loaded as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+INSTALLER = load(INSTALL)
+# What the installer writes on this machine: on Windows its Python for /usr/bin/python3, and the PowerShell tool off.
+PYTHON_WORD = INSTALLER.python_word()
+WINDOWS_ENV = {'env': {INSTALLER.POWERSHELL_TOOL: '0'}} if INSTALLER.WINDOWS else {}
 
 AGENTS = ['final-reviewer.md', 'fix-checker.md', 'implementer-copy.md', 'implementer-escalated.md',
           'implementer.md', 'kit-reviewer.md', 'plan-reviewer.md', 'plan-simplifier.md', 'plan-writer.md', 'sweeper.md',
@@ -33,9 +52,9 @@ OTHER = {'type': 'command', 'command': 'other-hook run'}
 GUARD = {'type': 'command', 'command': '/usr/bin/python3 -I "$HOME/.claude/hooks/guard-main-commit.py"', 'timeout': 10}
 SESSION = {'type': 'command', 'command': 'sh "$HOME/.claude/hooks/session-start-superpowers.sh"', 'timeout': 5}
 DISPATCH_GROUP = {'matcher': 'Agent', 'hooks': [
-    {'type': 'command', 'command': '/usr/bin/python3 -I "$HOME/.claude/hooks/guard-agent-dispatch.py"', 'timeout': 10}]}
+    {'type': 'command', 'command': PYTHON_WORD + ' -I "$HOME/.claude/hooks/guard-agent-dispatch.py"', 'timeout': 10}]}
 STOP_GROUP = {'hooks': [
-    {'type': 'command', 'command': '/usr/bin/python3 -I "$HOME/.claude/hooks/remind-context-cap.py"', 'timeout': 10}]}
+    {'type': 'command', 'command': PYTHON_WORD + ' -I "$HOME/.claude/hooks/remind-context-cap.py"', 'timeout': 10}]}
 SETTINGS = {
     'hooks': {
         'SessionStart': [{'matcher': 'startup|clear|compact', 'hooks': [SESSION]}],
@@ -54,6 +73,7 @@ SETTINGS_AFTER = {
     'enabledPlugins': {'superpowers@claude-plugins-official': True},
     'someUnknownKey': {'nested': [1, 2.5, None, 'é']},
     'theme': 'dark',
+    **WINDOWS_ENV,
 }
 CLAUDE_MD = '# notes\n- my notes\n\n@OTHER.md\n\n# other\nkeep me\n'
 
@@ -92,13 +112,13 @@ class HomeFixture(unittest.TestCase):
         self.home = os.path.join(self.root, self.home_name)
         self.claude = os.path.join(self.home, '.claude')
         os.makedirs(self.claude)
-        self.section = read(os.path.join(ROOT, 'claude-md', 'agentic-workflow.md'))
+        self.section = INSTALLER.local_text(read(os.path.join(ROOT, 'claude-md', 'agentic-workflow.md'), 'rb')).decode('utf-8')
 
     def run_install(self, *args):
         # Never let a run see the real HOME.
         self.assertTrue(os.path.realpath(self.home).startswith(TEMP_ROOT + os.sep))
-        return subprocess.run([PYTHON, '-I', INSTALL, *args], capture_output=True, text=True, timeout=60,
-                              env=dict(CLEAN_ENV, HOME=self.home))
+        return subprocess.run([PYTHON, '-I', INSTALL, *args], capture_output=True, text=True, encoding='utf-8',
+                              timeout=60, env=dict(CLEAN_ENV, HOME=self.home, USERPROFILE=self.home))
 
     def ok(self, *args):
         p = self.run_install(*args)
@@ -127,7 +147,7 @@ class Hooks(HomeFixture):
         self.ok('hooks')
         after = self.settings()
         self.assertEqual(after, SETTINGS_AFTER)
-        self.assertEqual(list(after), ['hooks', 'enabledPlugins', 'someUnknownKey', 'theme'])
+        self.assertEqual(list(after), list(SETTINGS_AFTER))
         self.assertEqual(list(after['hooks']), ['SessionStart', 'PreToolUse', 'Stop'])
         self.assertIn('"someUnknownKey": {\n    "nested": [\n      1,\n      2.5,\n      null,\n      "é"\n',
                       read(self.path('settings.json')))
@@ -141,7 +161,9 @@ class Hooks(HomeFixture):
         for name in HOOK_FILES:
             with self.subTest(name=name):
                 source = os.path.join(ROOT, 'hooks', name)
-                self.assertEqual(read(self.path('hooks', name), 'rb'), read(source, 'rb'))
+                expected = read(source, 'rb')
+                self.assertEqual(read(self.path('hooks', name), 'rb'),
+                                 INSTALLER.local_text(expected) if INSTALLER.rewrites('hooks', source) else expected)
                 self.assertEqual(mode_of(self.path('hooks', name)), mode_of(source))
         for name in HOOK_TESTS:
             with self.subTest(name=name):
@@ -150,14 +172,15 @@ class Hooks(HomeFixture):
 
     def test_hooks_creates_settings_when_there_is_none(self):
         self.ok('hooks')
-        self.assertEqual(self.settings(), {'hooks': {'PreToolUse': [DISPATCH_GROUP], 'Stop': [STOP_GROUP]}})
+        self.assertEqual(self.settings(), {'hooks': {'PreToolUse': [DISPATCH_GROUP], 'Stop': [STOP_GROUP]}, **WINDOWS_ENV})
 
     def test_installed_hook_tests_still_run_from_their_new_folder(self):
         self.write_settings(SETTINGS)
         self.ok('hooks')
         # test_hooks.py is left out: one of its tests reads the real ~/.claude skill, which a temp HOME doesn't have.
         p = subprocess.run([PYTHON, '-I', self.path('hooks', 'tests', 'test_dispatch.py')], capture_output=True,
-                           text=True, timeout=300, cwd=self.root, env=dict(CLEAN_ENV, HOME=self.home))
+                           text=True, encoding='utf-8', timeout=300, cwd=self.root,
+                           env=dict(CLEAN_ENV, HOME=self.home, USERPROFILE=self.home))
         self.assertEqual(p.returncode, 0, p.stderr[-3000:])
         self.assertIn('OK (skipped=', p.stderr)  # The replay tool's tests skip once installed.
 
@@ -174,7 +197,7 @@ class Hooks(HomeFixture):
             {'type': 'command', 'command': "/usr/bin/python3 -I '/Users/me/.claude/hooks/guard-agent-dispatch.py'",
              'timeout': 30}]}
         before = dict(SETTINGS, hooks=dict(SETTINGS['hooks'], PreToolUse=SETTINGS['hooks']['PreToolUse'] + [edited],
-                                           Stop=[STOP_GROUP]))
+                                           Stop=[STOP_GROUP]), **WINDOWS_ENV)
         self.write_settings(before)
         first = read(self.path('settings.json'), 'rb')
         p = self.ok('hooks')
@@ -187,7 +210,7 @@ class Hooks(HomeFixture):
              'timeout': 30}]}
         before = dict(SETTINGS, hooks=dict(SETTINGS['hooks'],
                                            PreToolUse=SETTINGS['hooks']['PreToolUse'] + [DISPATCH_GROUP],
-                                           Stop=[edited]))
+                                           Stop=[edited]), **WINDOWS_ENV)
         self.write_settings(before)
         first = read(self.path('settings.json'), 'rb')
         p = self.ok('hooks')
@@ -273,7 +296,8 @@ class AgentsAndScripts(HomeFixture):
         self.assertEqual(read(self.path('agents', 'another-agent.md')), 'theirs\n')
         for name in AGENTS:
             with self.subTest(name=name):
-                self.assertEqual(read(self.path('agents', name), 'rb'), read(os.path.join(ROOT, 'agents', name), 'rb'))
+                self.assertEqual(read(self.path('agents', name), 'rb'),
+                                 INSTALLER.local_text(read(os.path.join(ROOT, 'agents', name), 'rb')))
         self.assertEqual(sorted(os.listdir(self.path('scripts'))), SCRIPTS)
         for name in SCRIPTS:
             with self.subTest(name=name):
@@ -290,7 +314,7 @@ class AgentsAndScripts(HomeFixture):
             with self.subTest(name=name):
                 self.assertEqual(os.listdir(self.path('skills', name)), ['SKILL.md'])
                 self.assertEqual(read(self.path('skills', name, 'SKILL.md'), 'rb'),
-                                 read(os.path.join(ROOT, 'skills', name, 'SKILL.md'), 'rb'))
+                                 INSTALLER.local_text(read(os.path.join(ROOT, 'skills', name, 'SKILL.md'), 'rb')))
 
     def test_docs_copy_into_place(self):
         write(self.path('docs', 'another-doc.md'), 'theirs\n')
@@ -298,7 +322,8 @@ class AgentsAndScripts(HomeFixture):
         self.assertEqual(sorted(os.listdir(self.path('docs'))), ['another-doc.md', 'kits.md', 'plan-pairs.md'])
         self.assertEqual(read(self.path('docs', 'another-doc.md')), 'theirs\n')
         for name in ('kits.md', 'plan-pairs.md'):
-            self.assertEqual(read(self.path('docs', name), 'rb'), read(os.path.join(ROOT, 'claude-md', name), 'rb'))
+            self.assertEqual(read(self.path('docs', name), 'rb'),
+                             INSTALLER.local_text(read(os.path.join(ROOT, 'claude-md', name), 'rb')))
 
     def test_usage_errors_exit_2(self):
         for args in ((), ('nonsense',), ('rollback',), ('agents', 'extra'), ('docs', 'extra'), ('rollback', 'a', 'b')):
@@ -411,6 +436,55 @@ class SpacedHome(HomeFixture):
         self.assertIn(START, read(self.path('CLAUDE.md')))
         self.ok('rollback', folder)
         self.assertEqual(tree(self.claude), before)
+
+
+class WindowsInstall(HomeFixture):
+    I = INSTALLER
+
+    def test_python_word(self):
+        self.assertEqual(self.I.python_word('C:\\Py\\python.exe', True), 'C:/Py/python.exe')
+        self.assertEqual(self.I.python_word('C:\\Program Files\\Py\\python.exe', True),
+                         '"C:/Program Files/Py/python.exe"')
+        self.assertEqual(self.I.python_word('/x/python3', False), '/usr/bin/python3')
+
+    def test_local_text(self):
+        with mock.patch.object(self.I.sys, 'executable', 'C:\\Py\\python.exe'):
+            self.assertEqual(self.I.local_text(b'run /usr/bin/python3 -I x', windows=True), b'run C:/Py/python.exe -I x')
+            self.assertEqual(self.I.local_text(b'run /usr/bin/python3 -I x', windows=False), b'run /usr/bin/python3 -I x')
+
+    def test_home_folder_on_windows(self):
+        profile = 'C:\\Users\\Me'
+        self.assertEqual(self.I.home_folder({'HOME': '/c/Users/me'}, True, profile), profile)
+        self.assertEqual(self.I.home_folder({}, True, profile), profile)
+        with self.assertRaises(self.I.Stop):
+            self.I.home_folder({'HOME': 'D:\\other'}, True, profile)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: hooks check that settings.json env is an object')
+    def test_windows_hooks_refuse_an_env_that_is_not_an_object(self):
+        bad = b'{"env": []}\n'
+        write(self.path('settings.json'), bad)
+        p = self.run_install('hooks')
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('settings.json', p.stderr)
+        self.assertEqual(read(self.path('settings.json'), 'rb'), bad)
+        self.assertEqual(os.listdir(self.claude), ['settings.json'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: hooks set env.CLAUDE_CODE_USE_POWERSHELL_TOOL')
+    def test_windows_hooks_turn_the_powershell_tool_off(self):
+        self.ok('hooks')
+        self.assertEqual(self.settings()['env'], {'CLAUDE_CODE_USE_POWERSHELL_TOOL': '0'})
+        settings = self.settings()
+        settings['env']['CLAUDE_CODE_USE_POWERSHELL_TOOL'] = '1'
+        self.write_settings(settings)
+        self.ok('hooks')
+        self.assertEqual(self.settings()['env'], {'CLAUDE_CODE_USE_POWERSHELL_TOOL': '1'})
+
+
+class CopiedDefinitions(unittest.TestCase):
+    def test_the_path_helpers_match_the_reporter(self):
+        reporter = load(os.path.join(ROOT, 'scripts', 'workflow-report.py'))
+        self.assertEqual(INSTALLER.MSYS_DRIVE.pattern, reporter.MSYS_DRIVE.pattern)
+        self.assertEqual(inspect.getsource(INSTALLER.norm_path), inspect.getsource(reporter.norm_path))
 
 
 if __name__ == '__main__':

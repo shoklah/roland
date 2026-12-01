@@ -18,11 +18,13 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 
-HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+WINDOWS = os.name == 'nt'
+HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM) + (() if WINDOWS else (signal.SIGHUP,))
 TEST_FILE_PATTERN = re.compile(r'(^|/)(tests?|__tests__|spec)/|(_test|\.test|\.spec|_spec)\.|(^|/)test_[^/]+$')
 EXIT_CODES = {'passed': 0, 'failed': 1, 'no_tests': 1, 'couldnt_run': 3}
 TAIL_LINES = 40
@@ -46,7 +48,7 @@ class Interrupted(Exception):
 
 def git(cwd, *args):
     return subprocess.run(GIT + list(args), cwd=cwd, env=CLEAN_ENV, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, encoding='utf-8')
 
 
 def git_out(cwd, *args):
@@ -71,7 +73,7 @@ def parse_args(argv):
     parser.add_argument('--test-file', action='append', default=[],
                         help='a test file, relative to the repo root; replaces detection (repeatable)')
     parser.add_argument('--link', action='append', default=[],
-                        help='a path, relative to the repo root, to symlink into each temp copy (repeatable)')
+                        help='a path, relative to the repo root, to link into each temp copy (repeatable)')
     parser.add_argument('--timeout', type=float, default=600, help='seconds allowed for each test run (default 600)')
     if '--' not in argv:
         parser.error('missing -- TEST_COMMAND')
@@ -89,9 +91,14 @@ def repo_relative(toplevel, path, option):
     """A path inside the repo, relative to its root, or a UsageError."""
     if os.path.isabs(path):
         parent = os.path.realpath(os.path.dirname(path))
-        path = os.path.relpath(os.path.join(parent, os.path.basename(path)), toplevel)
+        try:
+            path = os.path.relpath(os.path.join(parent, os.path.basename(path)), toplevel)
+        except ValueError:  # on Windows, a path on another drive than the repo
+            raise UsageError('%s %s is not inside the repo' % (option, path))
     rel = os.path.normpath(path)
-    if rel == '.' or rel == '..' or rel.startswith('../') or os.path.isabs(rel):
+    # On Windows a drive-relative D:x, and on Python 3.13+ a rooted \x, are not absolute, yet leave the repo.
+    if (rel == '.' or rel == '..' or rel.startswith('..' + os.sep) or os.path.isabs(rel)
+            or os.path.splitdrive(rel)[0] or rel.startswith(os.sep)):
         raise UsageError('%s %s is not inside the repo' % (option, path))
     return rel
 
@@ -158,7 +165,46 @@ def add_links(repo, copy, links):
         if os.path.lexists(dst):
             raise CouldntRun('--link %s is already in the temp copy, so it is not an ignored path' % rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
+        make_link(src, dst)
+
+
+def make_link(src, dst):
+    """A symlink; on Windows a junction for a folder and a hard link, else a copy, for a file."""
+    if not WINDOWS:
         os.symlink(src, dst)
+    elif os.path.isdir(src):
+        # Native separators: cmd reads a / in a path as a switch.
+        r = subprocess.run(['cmd', '/c', 'mklink', '/J', os.path.normpath(dst), os.path.normpath(src)],
+                           stdin=subprocess.DEVNULL, capture_output=True)
+        if r.returncode != 0:
+            raise CouldntRun('could not link %s: %s' % (dst, (r.stdout + r.stderr).decode('utf-8', 'replace').strip()))
+    else:
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+
+def is_junction(path):
+    """True for a Windows junction (a directory link mklink /J makes); False elsewhere."""
+    return getattr(os.lstat(path), 'st_reparse_tag', 0) == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', -1)
+
+
+def is_link(path):
+    """True for a symlink or a Windows junction; False for a missing path."""
+    if not os.path.lexists(path):
+        return False
+    return os.path.islink(path) or is_junction(path)
+
+
+def remove_link(path):
+    """Remove a symlink or junction without following it into its target."""
+    if not os.path.lexists(path):
+        return
+    if is_junction(path):
+        os.rmdir(path)
+    else:
+        os.unlink(path)
 
 
 def add_worktree(repo, tmp, name, commit, worktrees):
@@ -173,7 +219,7 @@ def add_worktree(repo, tmp, name, commit, worktrees):
 def admin_dir(path, common_dir):
     """The worktree's folder inside the repo's git dir."""
     try:
-        with open(os.path.join(path, '.git')) as f:
+        with open(os.path.join(path, '.git'), encoding='utf-8') as f:
             line = f.read().strip()
         if line.startswith('gitdir: '):
             return line[len('gitdir: '):]
@@ -189,7 +235,7 @@ def remove_worktrees(repo, common_dir, worktrees):
         shutil.rmtree(path, ignore_errors=True)
         # If git could not remove it, drop its registration by hand, but only if it is ours.
         try:
-            with open(os.path.join(admin, 'gitdir')) as f:
+            with open(os.path.join(admin, 'gitdir'), encoding='utf-8') as f:
                 registered = f.read().strip()
         except OSError:
             continue
@@ -197,9 +243,12 @@ def remove_worktrees(repo, common_dir, worktrees):
             shutil.rmtree(admin, ignore_errors=True)
 
 
-def kill_group(pgid):
+def kill_group(pid):
+    if WINDOWS:
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(pid)], stdin=subprocess.DEVNULL, capture_output=True)
+        return
     try:
-        os.killpg(pgid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -210,9 +259,14 @@ def tail(output):
 
 def run_tests(command, cwd, timeout):
     """Run the command in its own process group. Returns (returncode or None on timeout, output tail)."""
+    if WINDOWS:
+        command = [shutil.which(command[0]) or command[0]] + command[1:]
+        group = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        group = {'start_new_session': True}
     try:
         proc = subprocess.Popen(command, cwd=cwd, env=dict(CLEAN_ENV, PWD=cwd), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **group)
     except OSError as e:
         raise CouldntRun('could not start the test command: %s' % e)
     output = b''
@@ -278,6 +332,11 @@ def check(opts, repo, base, named, result):
     finally:
         for sig in HANDLED_SIGNALS:
             signal.signal(sig, signal.SIG_IGN)  # finish cleaning up whatever arrives now
+        # Unlink first, so removing a copy never deletes the checkout's files through a link.
+        for path in worktrees:
+            for rel in opts.link:
+                if is_link(os.path.join(path, rel)):
+                    remove_link(os.path.join(path, rel))
         remove_worktrees(repo, common_dir, worktrees)
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -288,6 +347,9 @@ def interrupt(signum, frame):
 
 
 def main(argv):
+    if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
+    if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
+    if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
     opts = parse_args(argv)
     try:
         top = git(opts.repo, 'rev-parse', '--show-toplevel')
@@ -297,7 +359,8 @@ def main(argv):
         base = git(repo, 'rev-parse', '--verify', '--quiet', opts.base + '^{commit}')
         if base.returncode != 0:
             raise UsageError('--base %s is not a commit' % opts.base)
-        named = sorted(set(repo_relative(repo, p, '--test-file') for p in opts.test_file))
+        # with / as git writes them, like the test files the check finds itself
+        named = sorted(set(repo_relative(repo, p, '--test-file').replace(os.sep, '/') for p in opts.test_file))
         opts.link = [repo_relative(repo, p, '--link') for p in opts.link]
     except (UsageError, OSError) as e:
         sys.stderr.write('failing-test-check.py: error: %s\n' % e)

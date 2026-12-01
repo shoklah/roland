@@ -5,8 +5,10 @@ Run with: /usr/bin/python3 -I test_hooks.py
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -22,8 +24,41 @@ KIT_SCRIPT = os.path.join(HERE, '..', 'scripts', 'kit.py')
 STANDIN_KIT = os.path.join(HERE, 'kits', 'standin')
 KIT_TESTS = unittest.skipUnless(os.path.exists(KIT_SCRIPT) and os.path.isdir(STANDIN_KIT),
                                 'kit.py and the stand-in kit are not installed beside the hooks')
-PYTHON = '/usr/bin/python3'
+INSTALL = os.path.join(HERE, '..', 'install.py')
+PYTHON = sys.executable
+# Windows' CreateProcess looks in System32 before PATH, and System32's bash.exe is WSL's, not Git Bash.
+BASH = shutil.which('bash') if os.name == 'nt' else 'bash'
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
+
+# Copied from tests/test_report.py, since tests can't import each other: keep them the same.
+def load(path):
+    """The script at path loaded as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# A linked folder as the scripts make one: a junction on Windows, which needs no Developer Mode. A plain symlink
+# where wave.py is not beside the tests, as once they are installed beside the hooks.
+WAVE = os.path.join(HERE, '..', 'scripts', 'wave.py')
+make_link = load(WAVE).make_link if os.path.exists(WAVE) else os.symlink
+# None where install.py is not beside the tests, as once the tests are installed beside hooks the installer wrote.
+INSTALLER = load(INSTALL) if os.path.exists(INSTALL) else None
+
+
+def installed(data):
+    """data, a copied text file's bytes, as install.py writes it on this machine."""
+    return INSTALLER.local_text(data) if INSTALLER else data
+
+
+def install_hook(source, target):
+    """Copies the hook at source to target as install.py writes it."""
+    with open(source, 'rb') as f:
+        data = f.read()
+    with open(target, 'wb') as f:
+        f.write(installed(data) if INSTALLER and INSTALLER.rewrites('hooks', source) else data)
 
 
 def git(cwd, *args):
@@ -75,7 +110,7 @@ class RepoFixture(unittest.TestCase):
 
     def fill(self, text):
         for key, path in self.dirs.items():
-            text = text.replace(f'@{key}@', path)
+            text = text.replace(f'@{key}@', path.replace('\\', '/'))  # as a command writes it: bash drops a bare backslash
         return text
 
     def run_guard(self, command, cwd='main', mode='default', tool='Bash', env=None):
@@ -85,7 +120,7 @@ class RepoFixture(unittest.TestCase):
             'tool_input': {'command': self.fill(command), 'description': 'x', 'timeout': 120000, 'run_in_background': False},
         }
         p = subprocess.run([PYTHON, '-I', GUARD], input=json.dumps(payload), capture_output=True, text=True,
-                           timeout=20, env=dict(CLEAN_ENV, **(env or {})))
+                           encoding='utf-8', timeout=20, env=dict(CLEAN_ENV, **(env or {})))
         self.assertEqual(p.returncode, 0, p.stderr)
         if not p.stdout.strip():
             return None
@@ -176,6 +211,58 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
     def test_git_variables_in_the_hook_environment_do_not_hide_main(self):
         env = {'GIT_DIR': os.path.join(self.dirs['feature'], '.git')}
         self.assertEqual(self.decision('git commit -m x', cwd='main', env=env), 'ask')
+
+    def msys(self, key):
+        """The fixture folder as Git Bash writes it: C:\\x\\main-repo as /c/x/main-repo."""
+        path = self.dirs[key]
+        return f'/{path[0].lower()}{path[2:]}'.replace('\\', '/')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: Git Bash /c/ paths name native folders')
+    def test_cd_to_an_msys_path_on_main_is_denied(self):
+        native = self.dirs['main'].replace('\\', '/')  # shlex would drop the backslashes
+        self.assertEqual(self.decision(f'cd {native} && git commit -m x', cwd='plain'), 'ask')
+        self.assertEqual(self.decision(f'cd {self.msys("main")} && git commit -m x', cwd='plain'), 'ask')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: Git Bash /c/ paths name native folders')
+    def test_an_msys_cwd_on_main_still_asks(self):
+        self.dirs = dict(self.dirs, msys=self.msys('main'))
+        self.assertEqual(self.decision('git commit -m x', cwd='msys'), 'ask')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: Git Bash /c/ paths name native folders')
+    def test_cd_to_a_bare_msys_drive_then_into_main_asks(self):
+        drive, rest = self.msys('main')[:2], self.msys('main')[3:]
+        self.assertEqual(self.decision(f'cd {drive} && cd {rest} && git commit -m x', cwd='plain'), 'ask')
+
+    def test_a_git_bash_drive_reads_as_its_native_form_on_windows(self):
+        guard = load(GUARD)
+        guard.WINDOWS = True
+        cases = {'/c': 'C:/', '/c/': 'C:/', '/c/Users/x': 'C:/Users/x', '/D/x': 'D:/x', '/cd/x': '/cd/x',
+                 '/usr/bin': '/usr/bin', 'c/x': 'c/x'}
+        for path, native in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(guard.native_drive(path), native)
+        guard.WINDOWS = False
+        self.assertEqual(guard.native_drive('/c'), '/c')
+
+    def test_a_command_named_with_exe_is_read_without_it_on_windows(self):
+        guard = load(GUARD)
+        commands = ['git.exe commit -m x', 'git.EXE commit -m x', '"C:/Program Files/Git/cmd/git.exe" commit -m x',
+                    'bash.exe -c "git commit -m x"', 'timeout.exe 5 git commit -m x']
+        guard.WINDOWS = True
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn("commits directly to 'main'", guard.stop_reason(command, self.dirs['main']))
+        guard.WINDOWS = False
+        self.assertIsNone(guard.stop_reason('git.exe commit -m x', self.dirs['main']))
+
+    def test_a_path_git_bash_mounts_is_unknown_on_windows(self):
+        guard = load(GUARD)
+        guard.WINDOWS = True
+        self.assertIs(guard.resolve(self.dirs['plain'], '/tmp/repo', {}), guard.UNKNOWN)
+        self.assertIn("can't tell", guard.stop_reason('cd /tmp/repo && git commit -m x', self.dirs['plain']))
+        guard.WINDOWS = False
+        self.assertEqual(guard.resolve(self.dirs['plain'], '/tmp/repo', {}),
+                         os.path.normpath(os.path.join(self.dirs['plain'], '/tmp/repo')))
 
 
 class FolderVariablesSetInTheSameCommand(RepoFixture):
@@ -299,7 +386,8 @@ class LeavesEverythingElseAlone(RepoFixture):
     def test_bad_input_never_blocks_the_call(self):
         for text in ('not json', '{}', '{"tool_name":"Bash"}', '{"tool_name":"Bash","tool_input":{"command":3},"cwd":null}'):
             with self.subTest(text=text):
-                p = subprocess.run([PYTHON, '-I', GUARD], input=text, capture_output=True, text=True, timeout=20, env=CLEAN_ENV)
+                p = subprocess.run([PYTHON, '-I', GUARD], input=text, capture_output=True, text=True,
+                                   encoding='utf-8', timeout=20, env=CLEAN_ENV)
                 self.assertEqual((p.returncode, p.stdout), (0, ''))
 
 
@@ -307,12 +395,14 @@ class SessionStart(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix='session-start-test-')
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        self.hook = os.path.join(self.home, 'session-start-superpowers.sh')
+        install_hook(SESSION_START, self.hook)
 
     def install_linked_skill(self, body):
         # Skills are often symlinks: ~/.claude/skills/<name> links to a folder elsewhere.
         target = self.write_skill('shared-skills/using-superpowers', body)
         os.makedirs(f'{self.home}/.claude/skills')
-        os.symlink(target, f'{self.home}/.claude/skills/using-superpowers')
+        make_link(target, f'{self.home}/.claude/skills/using-superpowers')
 
     def install_guidelines(self, body):
         self.write_skill('.claude/plugins/marketplaces/karpathy-skills/skills/karpathy-guidelines', body)
@@ -326,8 +416,9 @@ class SessionStart(unittest.TestCase):
         return target
 
     def run_hook(self, home):
-        return subprocess.run(['sh', SESSION_START], input='{"hook_event_name":"SessionStart","source":"startup"}',
-                              capture_output=True, text=True, timeout=10, env=dict(CLEAN_ENV, HOME=home))
+        return subprocess.run(['sh', self.hook], input='{"hook_event_name":"SessionStart","source":"startup"}',
+                              capture_output=True, text=True, encoding='utf-8', timeout=10,
+                              env=dict(CLEAN_ENV, HOME=home, USERPROFILE=home))
 
     def install_kit_script(self, body=None):
         """Puts kit.py, or a script holding BODY, where the hook looks for it."""
@@ -450,17 +541,18 @@ class SettingsSnippet(unittest.TestCase):
         self.home = tempfile.mkdtemp(prefix='snippet-test-')
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         os.makedirs(f'{self.home}/.claude/hooks')
-        shutil.copy(GUARD, f'{self.home}/.claude/hooks/')
-        shutil.copy(SESSION_START, f'{self.home}/.claude/hooks/')
+        for hook in (GUARD, SESSION_START):
+            install_hook(hook, os.path.join(self.home, '.claude', 'hooks', os.path.basename(hook)))
         with open(SNIPPET) as f:
             self.hooks = json.load(f)['hooks']
 
     def commands(self, event):
-        return [h['command'] for group in self.hooks[event] for h in group['hooks']]
+        # As the README has the owner copy them on Windows: with their Python for /usr/bin/python3.
+        return [installed(h['command'].encode('utf-8')).decode('utf-8') for group in self.hooks[event] for h in group['hooks']]
 
     def run_command(self, command, stdin):
-        return subprocess.run(['bash', '-c', command], input=stdin, capture_output=True, text=True, timeout=20,
-                              env=dict(CLEAN_ENV, HOME=self.home))
+        return subprocess.run([BASH, '-c', command], input=stdin, capture_output=True, text=True,
+                              encoding='utf-8', timeout=20, env=dict(CLEAN_ENV, HOME=self.home, USERPROFILE=self.home))
 
     def test_guard_command_stops_a_commit_on_main(self):
         repo = f'{self.home}/repo'
@@ -514,8 +606,8 @@ class ContextCapHook(unittest.TestCase):
             f.writelines(json.dumps(row) + '\n' for row in rows)
 
     def run_raw(self, stdin):
-        p = subprocess.run([PYTHON, '-I', CONTEXT_CAP_HOOK], input=stdin, capture_output=True, text=True, timeout=30,
-                           env=CLEAN_ENV)
+        p = subprocess.run([PYTHON, '-I', CONTEXT_CAP_HOOK], input=stdin, capture_output=True, text=True,
+                           encoding='utf-8', timeout=30, env=CLEAN_ENV)
         return p.returncode, p.stdout
 
     def run_hook(self, rows, **extra):
@@ -627,11 +719,7 @@ class ContextCapHook(unittest.TestCase):
             lines = [line for line in hook if line.startswith(f'{name} =')]
             self.assertEqual(len(lines), 1, name)
             self.assertIn(lines[0], reporter, name)
-        modules = []
-        for name, path in (('reporter', REPORTER), ('hook', CONTEXT_CAP_HOOK)):
-            spec = importlib.util.spec_from_file_location(name, path)
-            modules.append(importlib.util.module_from_spec(spec))
-            spec.loader.exec_module(modules[-1])
+        modules = [load(REPORTER), load(CONTEXT_CAP_HOOK)]
         blocks = [self.call('Edit', **edit) for edit in self.LEDGER_EDITS] + [
             self.call('Bash', command="echo '- Handoff 1: 12:00' >> /tmp/run.md"),
             self.call('Bash', command="grep -n 'Handoff 1:' /tmp/run.md")]
@@ -639,6 +727,27 @@ class ContextCapHook(unittest.TestCase):
             self.assertEqual(modules[0].added_handoffs(block), modules[1].added_handoffs(block), block)
         for row in ({}, {'sessionId': 'abc'}, {'sessionId': 'other'}):
             self.assertEqual(modules[0].own_row(row, '/p/abc.jsonl'), modules[1].own_row(row, '/p/abc.jsonl'), row)
+
+    @unittest.skipUnless(os.path.exists(REPORTER), 'the reporter is not installed beside the hooks')
+    def test_the_msys_drive_copy_matches_the_reporter(self):
+        with open(REPORTER, encoding='utf-8') as f:
+            reporter = set(f.read().splitlines())
+        for hook in (GUARD, os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py'),
+                     os.path.join(HOOKS_DIR, 'remind-context-cap.py')):
+            with open(hook, encoding='utf-8') as f:
+                lines = [line for line in f.read().splitlines() if line.startswith('MSYS_DRIVE = ')]
+            self.assertEqual(len(lines), 1, hook)
+            self.assertIn(lines[0], reporter, hook)
+
+
+    def test_the_native_drive_copies_match_the_commit_guard(self):
+        def native_drive(path):
+            with open(path, encoding='utf-8') as f:
+                found = re.search(r'\ndef native_drive\(path\):\n(?:    .*\n|\n(?=    ))*', f.read())
+            self.assertIsNotNone(found, path)
+            return found.group(0)
+        for hook in ('guard-agent-dispatch.py', 'remind-context-cap.py'):
+            self.assertEqual(native_drive(os.path.join(HOOKS_DIR, hook)), native_drive(GUARD), hook)
 
 
 if __name__ == '__main__':

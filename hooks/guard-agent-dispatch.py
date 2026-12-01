@@ -21,6 +21,9 @@ import os
 import re
 import sys
 
+WINDOWS = os.name == 'nt'
+# Copied from scripts/workflow-report.py, since hooks can't import it: keep them the same.
+MSYS_DRIVE = re.compile(r'^/([A-Za-z])(?=/|$)')  # a Git Bash path's drive, as /c in /c/Users
 UNNAMED_TYPES = {None, '', 'general-purpose'}
 SUBAGENT_FOLDER = '/subagents/'
 # A typed slash command starts the message with these tags; a message that only quotes them further in does not count.
@@ -175,11 +178,22 @@ def transcripts_to_scan(path):
     return [path]
 
 
+# Copied from hooks/guard-main-commit.py: keep them the same.
+def native_drive(path):
+    """path with a leading Git Bash drive (/c) as C: on Windows, and a bare /c as the root C:/ (C: alone is the
+    drive's current folder), so it resolves like the native path; unchanged elsewhere."""
+    if not WINDOWS:
+        return path
+    return MSYS_DRIVE.sub(lambda drive: drive.group(1).upper() + (':' if drive.end() < len(path) else ':/'), path)
+
+
 def ordering_reason(path, row_events, reason):
     """reason unless an unlock comes after the last lock in the transcripts; None when there is no path or one
     can't be read."""
     if not isinstance(path, str) or not path:
         return None
+    if WINDOWS:  # C:\x\session\subagents\agent-x.jsonl and /c/x/... both read as C:/x/..., so SUBAGENT_FOLDER matches
+        path = native_drive(path.replace('\\', '/'))
     try:
         return None if unlocked_since_last_lock(transcripts_to_scan(path), row_events) else reason
     except OSError:
@@ -201,6 +215,9 @@ def decide(payload):
 
 
 def main():
+    if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
+    if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
+    if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
     try:
         reason = decide(json.load(sys.stdin.buffer))
         if reason:

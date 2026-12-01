@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -16,7 +17,7 @@ HOOKS_DIR = os.path.join(HERE, '..', 'hooks') if os.path.isdir(os.path.join(HERE
 HOOK = os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py')
 # The replay tool stays in the repo, so its tests are skipped once this file is installed.
 REPLAY = os.path.join(HERE, '..', 'tools', 'replay_dispatches.py')
-PYTHON = '/usr/bin/python3'
+PYTHON = sys.executable
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 DENY = [{'description': 'x'}, {'subagent_type': 'general-purpose', 'description': 'x'}]
@@ -94,7 +95,8 @@ class TempFolder(unittest.TestCase):
 
 class HookFixture(TempFolder):
     def run_stdin(self, text):
-        return subprocess.run([PYTHON, '-I', HOOK], input=text, capture_output=True, text=True, timeout=30, env=CLEAN_ENV)
+        return subprocess.run([PYTHON, '-I', HOOK], input=text, capture_output=True, text=True, encoding='utf-8',
+                              timeout=30, env=CLEAN_ENV)
 
     def run_hook(self, tool_input, transcript=None, path=None, tool='Agent'):
         """transcript is a list of rows to write and point at; path sends that transcript_path as it is."""
@@ -231,6 +233,14 @@ class FinalReviewNeedsSimplify(HookFixture):
         # The real path a nested hook receives is not yet confirmed live.
         self.assertIsNone(self.decision_in_subagent(FINAL, parent=[skill_call('simplify')]))
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows only: a backslash is a path separator')
+    def test_a_backslash_subagent_path_scans_the_session_transcript(self):
+        session = f'{self.projects}/session'
+        own = f'{session}/subagents/agent-x.jsonl'
+        write_rows(own, [])
+        write_rows(f'{session}.jsonl', [skill_call('simplify')])
+        self.assertIsNone(self.decision(FINAL, path=own.replace('/', '\\')))
+
     def test_a_subagent_transcript_counts_on_its_own(self):
         self.assertIsNone(self.decision_in_subagent(FINAL, parent=[], own=[skill_call('simplify')]))
 
@@ -257,16 +267,18 @@ class FinalReviewNeedsSimplify(HookFixture):
                 f.write(mention if count % 100 == 0 else fillers[count % 2])
                 count += 1
         self.assertGreaterEqual(os.path.getsize(path), 50 * 1024 * 1024)
+        # The time includes the hook's start, slow on a Windows runner while the exported suites run side by side.
+        limit = 5 if os.name == 'nt' else 2
 
         start = time.monotonic()
         self.assertEqual(self.decision(FINAL, path=path), 'deny')
-        self.assertLess(time.monotonic() - start, 2)
+        self.assertLess(time.monotonic() - start, limit)
 
         with open(path, 'ab') as f:
             f.write(json.dumps(skill_call('simplify')).encode() + b'\n')
         start = time.monotonic()
         self.assertIsNone(self.decision(FINAL, path=path))
-        self.assertLess(time.monotonic() - start, 2)
+        self.assertLess(time.monotonic() - start, limit)
 
 
 class OneSimplifyPerFinalReview(HookFixture):
@@ -436,6 +448,9 @@ class NeverBlocksOnBadInput(HookFixture):
     def test_final_review_with_an_unreadable_transcript_stays_silent(self):
         self.assertIsNone(self.decision(FINAL, path=f'{self.projects}/no such file.jsonl'))
         self.assertIsNone(self.decision(FINAL, path=self.projects))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows ignores a file\'s mode bits, so chmod 0 leaves it readable')
+    def test_final_review_with_a_transcript_it_may_not_read_stays_silent(self):
         locked = f'{self.projects}/locked.jsonl'
         write_rows(locked, [])
         os.chmod(locked, 0)
@@ -467,7 +482,7 @@ class NeverBlocksOnBadInput(HookFixture):
 class ReplayTool(TempFolder):
     def replay(self, tool=REPLAY, projects=None):
         return subprocess.run([PYTHON, '-I', tool, '--projects', projects or self.projects], capture_output=True,
-                              text=True, timeout=60, env=CLEAN_ENV)
+                              text=True, encoding='utf-8', timeout=60, env=CLEAN_ENV)
 
     def dispatch(self, call_id, **tool_input):
         return tool_call('Agent', tool_input, call_id=call_id)
@@ -575,7 +590,7 @@ class ReplayTool(TempFolder):
         ])
 
         p = subprocess.run([PYTHON, '-I', REPLAY, '--projects', 'Application Support/projects'], capture_output=True,
-                           text=True, timeout=60, env=CLEAN_ENV, cwd=self.root)
+                           text=True, encoding='utf-8', timeout=60, env=CLEAN_ENV, cwd=self.root)
 
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertRegex(p.stdout, r'(?m)^Dispatches: 1, denied 1, silent 0$')

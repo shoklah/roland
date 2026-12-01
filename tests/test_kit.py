@@ -2,10 +2,13 @@
 
 Run with: /usr/bin/python3 -I tests/test_kit.py
 """
+import importlib.util
+import inspect
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -14,7 +17,36 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.join(HERE, '..', 'scripts') if os.path.isdir(os.path.join(HERE, '..', 'scripts')) else os.path.join(HERE, '..')
 SCRIPT = os.path.join(SCRIPTS_DIR, 'kit.py')
 STANDIN = os.path.join(HERE, 'kits', 'standin')
-PYTHON = '/usr/bin/python3'
+PYTHON = sys.executable
+
+
+# Copied from tests/test_report.py, since tests can't import each other: keep them the same.
+def load(path):
+    """The script at path loaded as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+K = load(SCRIPT)
+# A linked folder as the scripts make one: a junction on Windows, which needs no Developer Mode.
+make_link = load(os.path.join(SCRIPTS_DIR, 'wave.py')).make_link
+
+
+def can_symlink():
+    """Whether this account can make a symlink: on Windows only in Developer Mode or elevated."""
+    folder = tempfile.mkdtemp(prefix='kit-test-probe-')
+    try:
+        os.symlink(folder, os.path.join(folder, 'link'))
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+SYMLINKS = can_symlink()
 
 # Copied from tests/test_failing_check.py, since tests can't import each other: keep them the same.
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
@@ -31,7 +63,7 @@ class Kit(unittest.TestCase):
 
     def run_script(self, *args):
         p = subprocess.run([PYTHON, '-I', SCRIPT, *args], cwd=self.root, capture_output=True, text=True,
-                           env=CLEAN_ENV, timeout=60)
+                           encoding='utf-8', env=CLEAN_ENV, timeout=60)
         return p.returncode, p.stdout, p.stderr
 
     def show(self, name, *args):
@@ -61,7 +93,9 @@ class Kit(unittest.TestCase):
         self.assertEqual(out['applies_when'], "The task changes the stand-in's sample file.")
         self.assertEqual([out['design'], out['guidance'], out['checklist']],
                          [os.path.join(folder, f) for f in ('design.md', 'guidance.md', 'checklist.md')])
-        self.assertEqual(out['checks'], [{'name': 'sample', 'command': f'/usr/bin/python3 -I {folder}/checks/sample.py'}])
+        # As kit_command writes it here: on Windows the running Python and the folder with / separators.
+        command = K.kit_command('/usr/bin/python3 -I {kit}/checks/sample.py', folder)
+        self.assertEqual(out['checks'], [{'name': 'sample', 'command': command}])
         self.assertEqual(out['bindings'], [{'read': os.path.join(folder, 'extra/always.md'), 'tag': None},
                                            {'read': os.path.join(folder, 'extra/motion.md'), 'tag': 'motion'}])
         self.assertEqual(out['stacks'], ['alpha'])
@@ -154,9 +188,10 @@ class Kit(unittest.TestCase):
     def test_list_follows_a_linked_kit_folder(self):
         # The real install: ~/.claude/kits/<name> links to the kits repo.
         os.rename(os.path.join(self.kits, 'standin'), os.path.join(self.root, 'elsewhere'))
-        os.symlink(os.path.join(self.root, 'elsewhere'), os.path.join(self.kits, 'standin'))
+        make_link(os.path.join(self.root, 'elsewhere'), os.path.join(self.kits, 'standin'))
         self.assertEqual(self.list_kits()['kits'], [self.STANDIN_ENTRY])
 
+    @unittest.skipUnless(SYMLINKS, "Symlinks only: this Windows account has no Developer Mode or elevation to make one")
     def test_list_refuses_a_link_that_leads_nowhere(self):
         # The kits repo moved: the kit must be named as refused, not dropped.
         os.symlink(os.path.join(self.root, 'gone'), os.path.join(self.kits, 'lost'))
@@ -172,7 +207,8 @@ class Kit(unittest.TestCase):
         self.assertEqual((rc, stderr), (1, ''))
         self.assertEqual(json.loads(stdout)['status'], 'refused')
 
-    @unittest.skipIf(os.geteuid() == 0, 'root reads any folder')
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows ignores a folder\'s mode bits, so chmod 0 leaves it readable')
+    @unittest.skipIf(os.name != 'nt' and os.geteuid() == 0, 'root reads any folder')
     def test_list_refuses_a_kits_folder_it_cannot_read(self):
         path = os.path.join(self.root, 'locked')
         os.mkdir(path)
@@ -193,6 +229,27 @@ class Kit(unittest.TestCase):
                 rc, stdout, stderr = self.run_script(*args)
                 self.assertEqual((rc, stdout), (2, ''))
                 self.assertTrue(stderr)
+
+
+class KitCommand(unittest.TestCase):
+    def test_kit_command_off_windows(self):
+        self.assertEqual(K.kit_command('/usr/bin/python3 -I {kit}/c.py', '/k', False), '/usr/bin/python3 -I /k/c.py')
+
+    def test_kit_command_on_windows(self):
+        self.assertEqual(K.kit_command('/usr/bin/python3 -I {kit}/c.py', 'C:\\k', True, 'C:\\Py\\python.exe'),
+                         'C:/Py/python.exe -I C:/k/c.py')
+
+    def test_kit_command_quotes_a_spaced_folder_on_windows(self):
+        self.assertEqual(K.kit_command('{kit}/c.py', 'C:\\U\\J S\\k', True, 'C:\\Py\\python.exe'),
+                         '"C:/U/J S/k"/c.py')
+
+
+class CopiedDefinitions(unittest.TestCase):
+    INSTALL = os.path.join(HERE, '..', 'install.py')
+
+    @unittest.skipUnless(os.path.exists(INSTALL), 'needs the repo checkout: install.py is not installed')
+    def test_python_word_matches_the_installer(self):
+        self.assertEqual(inspect.getsource(K.python_word), inspect.getsource(load(self.INSTALL).python_word))
 
 
 if __name__ == '__main__':

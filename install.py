@@ -14,7 +14,7 @@ Usage: /usr/bin/python3 -I install.py {snapshot|agents|section|scripts|docs|skil
   skills     Copies skills/<name>/SKILL.md into ~/.claude/skills/<name>/.
   hooks      Copies hooks/* into ~/.claude/hooks/ and the hook tests into ~/.claude/hooks/tests/,
              then adds the Agent dispatch hook and the Stop context cap hook to ~/.claude/settings.json,
-             each once.
+             each once. On Windows it also sets env.CLAUDE_CODE_USE_POWERSHELL_TOOL to "0" unless already set.
   rollback   Restores what the snapshot holds, removes settings.json or CLAUDE.md if the snapshot
              found none, and removes every file install copies that the snapshot doesn't hold.
              Other files stay.
@@ -24,29 +24,75 @@ exit 2 before anything is written.
 """
 import json
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
 import time
 
+WINDOWS = os.name == 'nt'
+# Copied from scripts/workflow-report.py, since install.py can't import it: keep them the same.
+MSYS_DRIVE = re.compile(r'^/([A-Za-z])(?=/|$)')  # a Git Bash path's drive, as /c in /c/Users
+
+
+# Copied from scripts/workflow-report.py, since install.py can't import it: keep them the same.
+def norm_path(path, windows=WINDOWS):
+    """path as this OS compares it: unchanged off Windows; on Windows with each \\ as /, a leading Git Bash drive
+    (/c) as c: and casefolded. For comparing only: output prints a path as read."""
+    if not windows:
+        return path
+    return MSYS_DRIVE.sub(r'\1:', path.replace('\\', '/')).casefold()
+
+
+def python_word(executable=None, windows=WINDOWS):
+    """The interpreter as a shell word for a command Git Bash runs: /usr/bin/python3 off Windows; on Windows the
+    running Python (sys.executable when executable is None) with each \\ as /, in double quotes when it holds a space."""
+    if not windows:
+        return '/usr/bin/python3'
+    word = (sys.executable if executable is None else executable).replace('\\', '/')
+    return '"%s"' % word if ' ' in word else word
+
+
 REPO = os.path.dirname(os.path.abspath(__file__))
 START = '<!-- agentic-workflow:start -->'
 END = '<!-- agentic-workflow:end -->'
-DISPATCH_COMMAND = '/usr/bin/python3 -I "$HOME/.claude/hooks/guard-agent-dispatch.py"'
+DISPATCH_COMMAND = python_word() + ' -I "$HOME/.claude/hooks/guard-agent-dispatch.py"'
 DISPATCH_GROUP = {'matcher': 'Agent', 'hooks': [{'type': 'command', 'command': DISPATCH_COMMAND, 'timeout': 10}]}
-CONTEXT_CAP_COMMAND = '/usr/bin/python3 -I "$HOME/.claude/hooks/remind-context-cap.py"'
+CONTEXT_CAP_COMMAND = python_word() + ' -I "$HOME/.claude/hooks/remind-context-cap.py"'
 CONTEXT_CAP_GROUP = {'hooks': [{'type': 'command', 'command': CONTEXT_CAP_COMMAND, 'timeout': 10}]}
 HOOK_GROUPS = (('PreToolUse', 'guard-agent-dispatch.py', DISPATCH_GROUP),
                ('Stop', 'remind-context-cap.py', CONTEXT_CAP_GROUP))
 HOOK_TESTS = ['test_hooks.py', 'test_dispatch.py', 'settings-snippet.json']
 SNAPSHOT_MARK = 'snapshot.json'
 SNAPSHOT_ITEMS = ['settings.json', 'CLAUDE.md', 'hooks']
+POWERSHELL_TOOL = 'CLAUDE_CODE_USE_POWERSHELL_TOOL'
 USAGE = 'usage: install.py {snapshot|agents|section|scripts|docs|skills|hooks|rollback SNAPSHOT_DIR}'
 
 
 class Stop(Exception):
     """Invalid input: report it and exit 2 without writing anything."""
+
+
+def home_folder(environ, windows=WINDOWS, profile=None):
+    """The home folder install writes under: HOME off Windows, which must be absolute; on Windows the profile folder
+    Claude Code uses, refusing a HOME that names another folder, where Git Bash's ~ would lead elsewhere."""
+    if not windows:
+        home = environ.get('HOME', '')
+        if not home or not os.path.isabs(home):
+            raise Stop('HOME must be an absolute path')
+        return home
+    profile = os.path.expanduser('~') if profile is None else profile
+    if 'HOME' in environ and norm_path(environ['HOME'], True) != norm_path(profile, True):
+        raise Stop('HOME (%s) and USERPROFILE (%s) name different folders' % (environ['HOME'], profile))
+    return profile
+
+
+def local_text(data, windows=WINDOWS):
+    """Copied text as this machine runs it: unchanged off Windows; on Windows with /usr/bin/python3 as python_word."""
+    if not windows:
+        return data
+    return data.replace(b'/usr/bin/python3', python_word(windows=windows).encode('utf-8'))
 
 
 def repo_files(folder, suffix='', dirs=False):
@@ -85,9 +131,11 @@ def write_atomic(path, data, mode):
         raise
 
 
-def copy_atomic(source, target):
+def copy_atomic(source, target, transform=None):
     with open(source, 'rb') as f:
         data = f.read()
+    if transform:
+        data = transform(data)
     write_atomic(target, data, stat.S_IMODE(os.stat(source).st_mode))
 
 
@@ -96,9 +144,16 @@ def write_text(path, text):
     write_atomic(path, text.encode('utf-8'), mode)
 
 
+def rewrites(step, source):
+    """Whether step copies source through local_text. Python files stay bytes: their /usr/bin/python3 is docstring
+    text, not a command this machine runs."""
+    return step in ('agents', 'docs', 'skills') or source.endswith('.sh')
+
+
 def copy_into(claude, step):
     for source, relative in install_plan()[step]:
-        copy_atomic(source, os.path.join(claude, relative))
+        target = os.path.join(claude, relative)
+        copy_atomic(source, target, local_text if rewrites(step, source) else None)
         print('installed ' + os.path.join(claude, relative))
 
 
@@ -131,7 +186,7 @@ def snapshot(home, claude):
 def section(claude):
     path = os.path.join(claude, 'CLAUDE.md')
     with open(os.path.join(REPO, 'claude-md', 'agentic-workflow.md'), encoding='utf-8') as f:
-        body = f.read()
+        body = local_text(f.read().encode('utf-8')).decode('utf-8')
     if not body.endswith('\n'):
         body += '\n'
     block = START + '\n' + body + END
@@ -186,11 +241,19 @@ def has_hook(groups, script, matcher=None):
 def hooks(claude):
     path = os.path.join(claude, 'settings.json')
     settings = load_settings(path)
+    if WINDOWS and not isinstance(settings.get('env', {}), dict):
+        raise Stop('%s: "env" is not an object' % path)
     copy_into(claude, 'hooks')
     events = settings.setdefault('hooks', {})
     missing = [(event, group) for event, script, group in HOOK_GROUPS
                if not has_hook(events.get(event, []), script, group.get('matcher'))]
-    if not missing:
+    changed = bool(missing)
+    if WINDOWS:
+        # Claude Code on Windows would otherwise run commands in PowerShell, which can't run the workflow's commands.
+        env = settings.setdefault('env', {})
+        changed = changed or POWERSHELL_TOOL not in env
+        env.setdefault(POWERSHELL_TOOL, '0')
+    if not changed:
         print('unchanged ' + path + ' (Agent and Stop hooks already present)')
         return
     for event, group in missing:
@@ -235,17 +298,17 @@ def rollback(claude, folder):
 
 
 def main(argv):
+    if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
+    if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
+    if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
     commands = {'snapshot': 0, 'agents': 0, 'section': 0, 'scripts': 0, 'docs': 0, 'skills': 0, 'hooks': 0, 'rollback': 1}
     if not argv or argv[0] not in commands or len(argv) != 1 + commands[argv[0]]:
         print(USAGE, file=sys.stderr)
         return 2
-    home = os.environ.get('HOME', '')
-    if not home or not os.path.isabs(home):
-        print('install.py: HOME must be an absolute path', file=sys.stderr)
-        return 2
-    claude = os.path.join(home, '.claude')
     command = argv[0]
     try:
+        home = home_folder(os.environ)
+        claude = os.path.join(home, '.claude')
         if command == 'snapshot':
             snapshot(home, claude)
         elif command in ('agents', 'scripts', 'docs', 'skills'):

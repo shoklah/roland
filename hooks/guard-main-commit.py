@@ -14,6 +14,9 @@ import shlex
 import subprocess
 import sys
 
+WINDOWS = os.name == 'nt'
+# Copied from scripts/workflow-report.py, since hooks can't import it: keep them the same.
+MSYS_DRIVE = re.compile(r'^/([A-Za-z])(?=/|$)')  # a Git Bash path's drive, as /c in /c/Users
 PROTECTED = {'main', 'master'}
 OPERATORS = set(';&|()\n')
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
@@ -66,13 +69,19 @@ def split_commands(command):
         yield words
 
 
+def command_name(word):
+    """The base name a command word runs, on Windows without a trailing .exe, since git.exe runs git there."""
+    name = os.path.basename(word)
+    return name[:-4] if WINDOWS and name.lower().endswith('.exe') else name
+
+
 def strip_prefixes(words):
     """Drop what can sit before the real command. Returns (words, git_location_was_overridden)."""
     overridden = False
     i = 0
     while i < len(words):
         word = words[i]
-        base = os.path.basename(word)
+        base = command_name(word)
         assignment = ASSIGNMENT.match(word)
         if word in SHELL_WORDS:
             i += 1
@@ -121,13 +130,23 @@ def record_assignments(words, variables):
             variables[assignment.group(1)] = expand(word[assignment.end():], variables)
 
 
+def native_drive(path):
+    """path with a leading Git Bash drive (/c) as C: on Windows, and a bare /c as the root C:/ (C: alone is the
+    drive's current folder), so it resolves like the native path; unchanged elsewhere."""
+    if not WINDOWS:
+        return path
+    return MSYS_DRIVE.sub(lambda drive: drive.group(1).upper() + (':' if drive.end() < len(path) else ':/'), path)
+
+
 def resolve(base, path, variables):
     path = expand(path, variables)
     if path is UNKNOWN:
         return UNKNOWN
+    path = native_drive(path)
     if path == '~' or path.startswith('~/'):
         path = os.path.expanduser('~') + path[1:]
-    if re.search(r'[*?]', path) or path == '-':
+    # On Windows a path still rooted at / is a Git Bash mount (/tmp), which native Python can't find.
+    if re.search(r'[*?]', path) or path == '-' or (WINDOWS and path.startswith('/')):
         return UNKNOWN
     if os.path.isabs(path):
         return os.path.normpath(path)
@@ -140,7 +159,7 @@ def run_git(folder, *args):
     # Git variables inherited from the harness must not redirect these lookups.
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     try:
-        return subprocess.run(['git', '-C', folder, *args], capture_output=True, text=True, timeout=5, env=env)
+        return subprocess.run(['git', '-C', folder, *args], capture_output=True, text=True, encoding='utf-8', timeout=5, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -207,7 +226,7 @@ def stop_reason(command, folder, switched=None, variables=None):
             # command alone, after the shell has already expanded its arguments.
             record_assignments(item, variables)
             continue
-        name = os.path.basename(words[0])
+        name = command_name(words[0])
         if name in DECLARATIONS:
             record_assignments(words[1:], variables)
         elif name in ('cd', 'pushd'):
@@ -266,7 +285,7 @@ def decide(payload):
     command = payload['tool_input']['command']
     if not isinstance(command, str) or 'commit' not in command:
         return None
-    folder = payload.get('cwd') or os.getcwd()
+    folder = native_drive(payload.get('cwd') or os.getcwd())
     try:
         return stop_reason(command, folder)
     except ValueError:  # Quotes shlex can't balance.
@@ -276,6 +295,9 @@ def decide(payload):
 
 
 def main():
+    if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
+    if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
+    if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
     try:
         payload = json.load(sys.stdin)
         reason = decide(payload)

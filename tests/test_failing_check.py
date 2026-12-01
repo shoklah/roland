@@ -3,25 +3,40 @@
 Run with: /usr/bin/python3 -I tests/test_failing_check.py
 """
 import json
+import importlib.util
+import ntpath
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The script sits in ../scripts in the repo and in .. once installed to ~/.claude/scripts/tests.
 SCRIPTS_DIR = os.path.join(HERE, '..', 'scripts') if os.path.isdir(os.path.join(HERE, '..', 'scripts')) else os.path.join(HERE, '..')
 SCRIPT = os.path.join(SCRIPTS_DIR, 'failing-test-check.py')
-PYTHON = '/usr/bin/python3'
+PYTHON = sys.executable
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 CHECK_SH = 'test -f feature.txt\n'
 
 
+# Copied from tests/test_report.py, since tests can't import each other: keep them the same.
+def load(path):
+    """The script at path loaded as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def git(cwd, *args):
-    return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True, env=CLEAN_ENV).stdout
+    return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True, encoding='utf-8',
+                          env=CLEAN_ENV).stdout
 
 
 def make_repo(path):
@@ -45,6 +60,9 @@ def commit(repo, message):
 
 
 def pid_alive(pid):
+    if os.name == 'nt':  # os.kill would end the process there
+        out = subprocess.run(['tasklist', '/FI', 'PID eq %d' % pid, '/NH'], capture_output=True).stdout
+        return str(pid).encode() in out.split()
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -67,7 +85,7 @@ class FailingCheck(unittest.TestCase):
         full_env = dict(CLEAN_ENV, TMPDIR=self.systmp)
         full_env.update(env or {})
         p = subprocess.run([PYTHON, '-I', SCRIPT, *args], cwd=cwd or self.repo, capture_output=True, text=True,
-                           env=full_env, timeout=timeout)
+                           encoding='utf-8', env=full_env, timeout=timeout)
         self.last_rc = p.returncode
         self.last_stderr = p.stderr
         return json.loads(p.stdout) if p.stdout.strip() else None
@@ -140,8 +158,13 @@ class FailingCheck(unittest.TestCase):
         base = self.build(base_has_feature=False, head_has_feature=True)
         before = self.snapshot()
         started = time.time()
-        out = self.run_script(['--base', base, '--timeout', '1', '--',
-                               'sh', '-c', 'sleep 30 & echo $! > "$1"; wait', 'sh', pid_file])
+        # The command starts a sleeping child and waits for it, so only killing the whole tree stops the child.
+        command = ('import subprocess, sys\n'
+                   'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+                   'with open(sys.argv[1], "w", encoding="utf-8") as f:\n'
+                   '    f.write(str(child.pid))\n'
+                   'child.wait()\n')
+        out = self.run_script(['--base', base, '--timeout', '1', '--', PYTHON, '-c', command, pid_file])
         self.assertLess(time.time() - started, 15)
         self.assertEqual((out['result'], out['control_rc'], self.last_rc), ('couldnt_run', None, 3))
         self.assertIn('timed out', out['reason'])
@@ -309,13 +332,44 @@ class FailingCheck(unittest.TestCase):
             self.assertEqual(self.last_rc, 2, args)
         self.assertNothingLeftBehind()
 
+    def test_a_path_on_another_drive_is_a_usage_error(self):
+        checker = load(SCRIPT)
+        on_d = ValueError("path is on mount 'D:', start on mount 'C:'")  # what Windows' relpath raises
+        with mock.patch.object(checker.os.path, 'relpath', side_effect=on_d):
+            with self.assertRaisesRegex(checker.UsageError, 'is not inside the repo'):
+                checker.repo_relative(self.repo, os.path.join(self.root, 'test_a.py'), '--test-file')
+
+    def test_a_drive_relative_or_rooted_path_is_a_usage_error_on_windows(self):
+        # Python 3.13+ on Windows: ntpath rules, and a rooted path with no drive is not absolute.
+        checker = load(SCRIPT)
+        path = types.SimpleNamespace(normpath=ntpath.normpath, splitdrive=ntpath.splitdrive,
+                                     isabs=lambda p: ntpath.isabs(p) and bool(ntpath.splitdrive(p)[0]))
+        with mock.patch.object(checker, 'os', types.SimpleNamespace(path=path, sep='\\')):
+            for rel in ('D:x', '\\repo\\tests\\test_a.py', '/repo/tests/test_a.py'):
+                with self.subTest(rel=rel), self.assertRaisesRegex(checker.UsageError, 'is not inside the repo'):
+                    checker.repo_relative(self.repo, rel, '--test-file')
+            self.assertEqual(checker.repo_relative(self.repo, 'tests/test_a.py', '--test-file'), 'tests\\test_a.py')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows arguments are Unicode, so none holds an undecodable byte')
+    def test_an_undecodable_path_is_still_a_usage_error(self):
+        base = self.build(base_has_feature=False, head_has_feature=True)
+        path = os.fsdecode(b'/x\xff')  # '/x\udcff', a lone surrogate the stream must still print
+        self.assertIsNone(self.run_script(['--base', base, '--test-file', path, '--', 'true'],
+                                          env={'LC_ALL': 'en_US.UTF-8', 'LANG': 'en_US.UTF-8'}))
+        self.assertEqual(self.last_rc, 2, self.last_stderr)
+        self.assertIn('is not inside the repo', self.last_stderr)
+        self.assertNotIn('Traceback', self.last_stderr)
+        self.assertNothingLeftBehind()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows has no SIGTERM to catch, as terminate() ends the process at once')
     def test_a_terminated_run_cleans_up_and_kills_the_test(self):
         base = self.build(base_has_feature=False, head_has_feature=True)
         before = self.snapshot()
         pid_file = os.path.join(self.root, 'child.pid')
         env = dict(CLEAN_ENV, TMPDIR=self.systmp)
         p = subprocess.Popen([PYTHON, '-I', SCRIPT, '--base', base, '--', 'sh', '-c', 'echo $$ > "$1"; sleep 30', 'sh',
-                              pid_file], cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              pid_file], cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding='utf-8')
         deadline = time.time() + 15
         while not os.path.exists(pid_file) and time.time() < deadline:
             time.sleep(0.05)

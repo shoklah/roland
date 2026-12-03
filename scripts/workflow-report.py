@@ -59,7 +59,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               goal and kit_check_runs, its window and what the window,
               over a handed-off run's whole chain of transcripts, shows: dispatches, skills, refusals, models, tokens
               and cost, advisor, its spend by phase, its main calls' context (with context.handoff_to, the key of the
-              session handed off to), tool-result characters by call class and
+              session handed off to, and context.by_group, the same facts per cap group), tool-result characters by
+              call class and
               inline and delegated sweeps (counts, and sweep_list in time order), its WARN and information lines,
               later fix commits), "sessions" (each main transcript's rows in range outside its run windows, with
               their models, advisor, spend by phase, main calls' context, tool-result characters and sweeps (with
@@ -69,7 +70,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               last plain "Goal:" line, else its brief's, else its newest held record's; null for none) and spec (its
               newest held record's, else the record-named spec it last wrote, else its starter's), its context
               also carrying context.handoff_to) and
-              "totals" (scoreboard, weeks, context (the units' context, tool-result characters and sweeps by week),
+              "totals" (scoreboard, weeks, context (the units' context, tool-result characters and sweeps by week,
+              with by_group), context_caps (each context cap with its group, tokens and the day it applies from),
               run_time, skills, models, advisor, offers, usage, health); each WARN also as an
               object with its kind, run or session, step, skill and agent, each session's title, each step's agent
               id, time and end with the dispatch and skill load tied to it, each dispatch's "pair", whether it is a
@@ -1339,9 +1341,25 @@ def caps(model):
     return CONTEXT_CAP, COMPACT_AT
 
 
+CAP_GROUPS = ('fable', 'other')  # the cap groups of a unit's context.by_group, in their --json order
+
+
+def cap_group(model):
+    """A call's cap group by model: 'fable' when caps gives it the Fable cap, else 'other'."""
+    return 'fable' if caps(model)[0] == FABLE_CAP else 'other'
+
+
 def cap_at(model, timestamp):
     """The context cap of a call by model at timestamp: its model's (caps) from FABLE_CAP_FROM, else CONTEXT_CAP."""
     return caps(model)[0] if (timestamp or '')[:10] >= FABLE_CAP_FROM else CONTEXT_CAP
+
+
+def context_caps():
+    """The context caps cap_at applies, per CAP_GROUPS group: a row applies from its from day until the next row of its
+    group, None meaning from the start."""
+    return [{'group': 'fable', 'tokens': CONTEXT_CAP, 'from': None},
+            {'group': 'fable', 'tokens': FABLE_CAP, 'from': FABLE_CAP_FROM},
+            {'group': 'other', 'tokens': CONTEXT_CAP, 'from': None}]
 
 
 def context_facts(contexts, events):
@@ -1349,24 +1367,32 @@ def context_facts(contexts, events):
     largest, whether one is over its own model's cap (cap_at), the calls after the first one over it timed at or
     before the first handoff or compact event at or after it, but for one at or under a cap raised above CONTEXT_CAP,
     and that first handoff's time; None with no call. events are the main transcripts' own, so a subagent's compaction
-    ends nothing."""
+    ends nothing. by_group gives the same facts but the handoff for each CAP_GROUPS group with calls (cap_group), its
+    calls past the cap those of the unit's count in the group."""
     if not contexts:
         return None
-    tokens = [n for _, n, _ in contexts]
-    over = next((i for i, (t, n, model) in enumerate(contexts) if n > cap_at(model, t)), None)
-    calls_over_cap, handoff = 0, None
+    flags = [n > cap_at(model, t) for t, n, model in contexts]
+    over = next((i for i, flag in enumerate(flags) if flag), None)
+    counted, handoff = set(), None
     if over is not None:
         start = contexts[over][0] or ''
         later = [(timestamp, kind) for timestamp, kind, _ in events
                  if kind in ('handoff', 'compact') and timestamp >= start]
         end = min((timestamp for timestamp, _ in later), default=None)
         handoff = min((timestamp for timestamp, kind in later if kind == 'handoff'), default=None)
-        calls_over_cap = sum(1 for timestamp, n, model in contexts[over + 1:]
-                             if (end is None or (timestamp or '') <= end)
-                             and not n <= cap_at(model, timestamp) > CONTEXT_CAP)
-    return {'calls': len(tokens), 'tokens': sum(tokens), 'median_tokens': statistics.median(tokens),
-            'max_tokens': max(tokens), 'over_cap': over is not None, 'calls_over_cap': calls_over_cap,
-            'handoff': handoff}
+        counted = {i for i, (timestamp, n, model) in enumerate(contexts[over + 1:], over + 1)
+                   if (end is None or (timestamp or '') <= end)
+                   and not n <= cap_at(model, timestamp) > CONTEXT_CAP}
+
+    def summary(held):
+        tokens = [contexts[i][1] for i in held]
+        return {'calls': len(tokens), 'tokens': sum(tokens), 'median_tokens': statistics.median(tokens),
+                'max_tokens': max(tokens), 'over_cap': any(flags[i] for i in held),
+                'calls_over_cap': len(counted.intersection(held))}
+    groups = [cap_group(model) for _, _, model in contexts]
+    by_group = [{'group': name, **summary(held)} for name in CAP_GROUPS
+                if (held := [i for i, group in enumerate(groups) if group == name])]
+    return {**summary(range(len(contexts))), 'handoff': handoff, 'by_group': by_group}
 
 
 def cap_slips(contexts, events):
@@ -4084,19 +4110,25 @@ def week_rows(runs, entries, usage):
 def context_rows(runs, entries, sessions):
     """One row per week, from Sunday 07:00 UTC, of the units with a context, a run by its record's time and a session
     by its start: their summed calls, tokens and tool-result characters by class, their largest context, how many went
-    over the cap, and their summed sweeps."""
+    over the cap, and their summed sweeps; by_group gives, for each CAP_GROUPS group the week's units have, its summed
+    calls and tokens, its largest context and how many units went over the cap in it."""
     weeks = {}
     units = [(r['_time'], entry) for r, entry in zip(runs, entries)]
     units += [(parse_time(s['start']), s) for s in sessions]
     for t, unit in units:
         if t is not None and unit['context'] is not None:
             weeks.setdefault(week_start(t), []).append(unit)
+
+    def summed(contexts):
+        return {'calls': sum(c['calls'] for c in contexts), 'tokens': sum(c['tokens'] for c in contexts),
+                'max_tokens': max(c['max_tokens'] for c in contexts),
+                'units_over_cap': sum(c['over_cap'] for c in contexts)}
     rows = []
     for week, group in sorted(weeks.items()):
-        rows.append({'week': week.date().isoformat(), 'calls': sum(u['context']['calls'] for u in group),
-                     'tokens': sum(u['context']['tokens'] for u in group),
-                     'max_tokens': max(u['context']['max_tokens'] for u in group),
-                     'units_over_cap': sum(u['context']['over_cap'] for u in group),
+        parts = [g for u in group for g in u['context']['by_group']]
+        by_group = [{'group': name, **summed(held)} for name in CAP_GROUPS
+                    if (held := [g for g in parts if g['group'] == name])]
+        rows.append({'week': week.date().isoformat(), **summed([u['context'] for u in group]), 'by_group': by_group,
                      'tool_results': {cls: sum(u['tool_results'][cls] for u in group) for cls in TOOL_CLASSES},
                      'sweeps': {k: sum(u['sweeps'][k] for u in group) for k in SWEEP_KINDS}})
     return rows
@@ -4349,7 +4381,7 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
         'sessions': sessions,
         'totals': {'scoreboard': scoreboard(runs, entries, sessions, advisor, usage),
                    'weeks': week_rows(runs, entries, usage), 'context': context_rows(runs, entries, sessions),
-                   'run_time': run_time(runs, entries),
+                   'context_caps': context_caps(), 'run_time': run_time(runs, entries),
                    'skills': skill_totals(units),
                    'models': model_totals(runs, entries), 'advisor': advisor, 'offers': offer_totals(runs),
                    'usage': usage,

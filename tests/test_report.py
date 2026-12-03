@@ -999,7 +999,7 @@ class Report(unittest.TestCase):
         self.assertEqual(sorted(data), ['accounts', 'categories', 'changes', 'generated', 'now', 'runs', 'sessions',
                                         'since', 'stage_table', 'totals', 'version'])
         self.assertEqual(sorted(data['totals']),
-                         ['advisor', 'context', 'health', 'models', 'offers', 'run_time', 'scoreboard', 'skills',
+                         ['advisor', 'context', 'context_caps', 'health', 'models', 'offers', 'run_time', 'scoreboard', 'skills',
                           'usage', 'weeks'])
         self.assertEqual(data['now'], '2026-11-07T12:00:00+00:00')
         self.assertIsNone(data['since'])
@@ -4026,7 +4026,9 @@ class HealthCheck(Report):
                         'by_role': {}, 'failed': {}, 'weeks': []},
             'notes': {'notes': 0, 'changed': 0, 'missing': 0}, 'refusals': {},
             'context': {'calls': 2, 'tokens': 1000010, 'median_tokens': 500005.0, 'max_tokens': 1000000,
-                        'over_cap': True, 'calls_over_cap': 1, 'handoff': None, 'handoff_to': None},
+                        'over_cap': True, 'calls_over_cap': 1, 'handoff': None, 'handoff_to': None,
+                        'by_group': [{'group': 'other', 'calls': 2, 'tokens': 1000010, 'median_tokens': 500005.0,
+                                      'max_tokens': 1000000, 'over_cap': True, 'calls_over_cap': 1}]},
             'tool_results': {'read': 0, 'edit': 0, 'run': 0, 'bash_other': 0, 'agent': 0, 'mcp': 0, 'other': 0},
             'sweeps': {'inline': 0, 'delegated': 0}, 'sweep_list': [],
             'warns': ['WARN: session sess-1.jsonl: startup guidelines missing'],
@@ -4316,7 +4318,10 @@ class HealthCheck(Report):
         [session] = self.json()['sessions']
         self.assertEqual(session['context'], {'calls': 2, 'tokens': 200_050, 'median_tokens': 100_025.0,
                                               'max_tokens': 200_000, 'over_cap': False, 'calls_over_cap': 0,
-                                              'handoff': None, 'handoff_to': None})
+                                              'handoff': None, 'handoff_to': None,
+                                              'by_group': [{'group': 'other', 'calls': 2, 'tokens': 200_050,
+                                                            'median_tokens': 100_025.0, 'max_tokens': 200_000,
+                                                            'over_cap': False, 'calls_over_cap': 0}]})
 
     def test_json_context_counts_calls_past_the_cap_until_a_handoff_or_compaction(self):
         rows = [asst('m1', u=OVER_CAP, ts='2026-11-05T10:00:01.000Z'), asst('m2', u=OVER_CAP, ts='2026-11-05T10:00:02.000Z'),
@@ -4673,6 +4678,7 @@ class HealthCheck(Report):
         session = next(s for s in data['sessions'] if s['file'] == os.path.join(self.projects, 'proj', 'sess-1.jsonl'))
         # the run's record-writing row is one more call past the cap
         self.assertEqual((run['context']['calls_over_cap'], session['context']['calls_over_cap']), (3, 2))
+        self.assertEqual([(g['group'], g['calls_over_cap']) for g in run['context']['by_group']], [('other', 3)])
 
     def test_json_units_carry_tool_result_chars_by_class(self):
         def call(tid, name, inp, ts):
@@ -5025,9 +5031,8 @@ class HealthCheck(Report):
                          (False, True, True))
 
     def test_calls_over_cap_skip_a_call_under_its_raised_cap(self):
-        def facts(*calls, on=FABLE_CAP_FROM):
-            found = REPORTER.context_facts([(f'{on}T10:00:0{i}.000Z', n * 1000, model)
-                                            for i, (model, n) in enumerate(calls, 1)], [])
+        def facts(*calls, **on):
+            found = self.facts(*calls, **on)
             return found['over_cap'], found['calls_over_cap']
         F, O = self.FABLE, self.OPUS
         self.assertEqual(facts((F, 400), (O, 400)), (True, 0))
@@ -5035,6 +5040,67 @@ class HealthCheck(Report):
         self.assertEqual(facts((O, 310), (F, 320), (O, 330)), (True, 1))
         # before the install day every call keeps the default cap and counts as before
         self.assertEqual(facts((F, 310), (F, 320), (F, 330), on=self.day_before(FABLE_CAP_FROM)), (True, 2))
+
+    def facts(self, *calls, on=FABLE_CAP_FROM):
+        """context_facts for calls, (model, thousands of tokens) each, on day on."""
+        return REPORTER.context_facts([(f'{on}T10:00:0{i}.000Z', n * 1000, model)
+                                       for i, (model, n) in enumerate(calls, 1)], [])
+
+    def test_cap_group_is_fable_only_on_fable(self):
+        self.assertEqual([REPORTER.cap_group(m) for m in (self.FABLE, self.OPUS, None, 3)],
+                         ['fable', 'other', 'other', 'other'])
+
+    def test_by_group_splits_the_calls_and_adds_up(self):
+        F, O = self.FABLE, self.OPUS
+        found = self.facts((O, 310), (F, 400), (O, 100), (F, 200))
+        self.assertEqual(found['by_group'], [
+            {'group': 'fable', 'calls': 2, 'tokens': 600_000, 'median_tokens': 300_000, 'max_tokens': 400_000,
+             'over_cap': False, 'calls_over_cap': 0},
+            {'group': 'other', 'calls': 2, 'tokens': 410_000, 'median_tokens': 205_000, 'max_tokens': 310_000,
+             'over_cap': True, 'calls_over_cap': 1}])
+        self.assertEqual(sum(g['calls_over_cap'] for g in found['by_group']), found['calls_over_cap'])
+
+    def test_by_group_holds_only_groups_with_calls(self):
+        self.assertEqual([g['group'] for g in self.facts((self.OPUS, 100), (None, 100))['by_group']], ['other'])
+        self.assertEqual([g['group'] for g in self.facts((self.FABLE, 100))['by_group']], ['fable'])
+
+    def test_by_group_counts_a_call_after_another_groups_overrun(self):
+        before = self.day_before(FABLE_CAP_FROM)
+        fable, other = self.facts((self.OPUS, 310), (self.FABLE, 200), on=before)['by_group']
+        self.assertEqual((fable['over_cap'], fable['calls_over_cap'], other['calls_over_cap']), (False, 1, 0))
+        [fable] = self.facts((self.FABLE, 310), on=before)['by_group']  # judged at 300K before its cap
+        self.assertTrue(fable['over_cap'])
+
+    def test_json_context_carries_by_group_for_a_session(self):
+        self.session([self.context(400_000, model=self.FABLE, day=FABLE_CAP_FROM),
+                       self.context(100_000, day=FABLE_CAP_FROM), self.turn_end()])
+        [session] = self.json('--now', '2026-12-04T00:00:00Z')['sessions']
+        self.assertEqual([(g['group'], g['calls'], g['max_tokens']) for g in session['context']['by_group']],
+                         [('fable', 1, 400_000), ('other', 1, 100_000)])
+
+    def test_context_caps_agree_with_cap_at(self):
+        caps = REPORTER.context_caps()
+        self.assertEqual([(c['group'], c['from']) for c in caps],
+                         [('fable', None), ('fable', FABLE_CAP_FROM), ('other', None)])
+        for model in (self.FABLE, self.OPUS, None):
+            group = REPORTER.cap_group(model)
+            for day in (self.day_before(FABLE_CAP_FROM), FABLE_CAP_FROM, '2027-01-01'):
+                [tokens] = [c['tokens'] for c in caps if c['group'] == group and (c['from'] or '') <= day][-1:]
+                self.assertEqual(tokens, REPORTER.cap_at(model, day + 'T12:00:00Z'), (model, day))
+
+    def test_weekly_context_rows_split_by_group(self):
+        day = FABLE_CAP_FROM
+        self.session([self.context(600_000, model=self.FABLE, day=day), self.context(400_000, day=day)], sid='both')
+        self.session([self.context(100_000, day=day)], sid='opus')
+        out = self.json('--now', '2026-12-04T00:00:00Z')
+        self.assertEqual(out['totals']['context_caps'], REPORTER.context_caps())
+        [row] = out['totals']['context']
+        self.assertEqual(row['units_over_cap'], 1)
+        self.assertEqual([(g['group'], g['calls'], g['units_over_cap']) for g in row['by_group']],
+                         [('fable', 1, 1), ('other', 2, 1)])
+        self.assertEqual(sum(g['calls'] for g in row['by_group']), row['calls'])
+        self.assertEqual(sum(g['tokens'] for g in row['by_group']), row['tokens'])
+        self.assertEqual(max(g['max_tokens'] for g in row['by_group']), row['max_tokens'])
 
     def fable_session(self, model, day):
         """A main session of two 400K calls by model and a turn end, on day; its --health cap warnings and its

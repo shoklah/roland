@@ -38,8 +38,9 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               required offer with no entry, and for schema 4 records each step's agent id against the launched
               dispatches, and for schema 5 records each finding's category and validity, each review step's
               strengths and their number against its report's count line, for schema 8 records a missing
-              headline, goal or (plan and Full) spec, for schema 9 plan records with a plan pair its built level, a
-              plan per level and each plan step's plan_effort (plan_pair_incomplete), for schema 10 records the
+              headline, goal or (plan and Full) spec, or a goal that is not one slug (goal_not_slug), for
+              schema 9 plan records with a plan pair its built level, a plan per level and each plan step's
+              plan_effort (plan_pair_incomplete), for schema 10 records the
               implement steps against the launched implementers, warning on each untied one like other steps, and
               for a run whose stage was read on or after the stages by pace day it warns on a main session on
               Fable where its stage calls for Opus (stage_model_differs), and on a pinned agent's dispatch launched
@@ -67,9 +68,9 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               sweep_list), and its start, end and project over the whole transcript, and its slash commands, never
               split by run windows, by name and time, never their
               arguments, and who started it (started_by: the starter's key and started or handoff), its goal (its
-              last plain "Goal:" line, else its brief's, else its newest held record's; null for none) and spec (its
-              newest held record's, else the record-named spec it last wrote, else its starter's), its context
-              also carrying context.handoff_to) and
+              last plain "Goal:" line naming one slug or none, else its brief's, else its newest held record's; null
+              for none) and spec (its newest held record's, else the record-named spec it last wrote, else its
+              starter's), its context also carrying context.handoff_to) and
               "totals" (scoreboard, weeks, context (the units' context, tool-result characters and sweeps by week,
               with by_group), context_caps (each context cap with its group, tokens and the day it applies from),
               run_time, skills, models, advisor, offers, usage, health); each WARN also as an
@@ -236,7 +237,7 @@ SCHEMA = {
     'headline': 'one line saying what the run achieved, written by the finishing session from its ledger (schema 8)',
     'spec': '{"project": absolute path of the spec\'s own project, its main checkout, "path": the spec\'s path under '
             'that project\'s root}, on plan records and Full runs; absent on a Small run with no spec (schema 8)',
-    'goal': 'the goal\'s name, or null for none; never left out (schema 8)',
+    'goal': 'the goal\'s name, one slug of letters, digits, _ and -, or null for none; never left out (schema 8)',
     'archive': 'path of the run\'s ledger in the archive, or absent',
     'risk_area': 'bool',
     'stage': 'Fable stage: "1", "2", "3" or "out"',
@@ -382,7 +383,8 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
             'claude-workflow#72'),
            ('2026-11-30', 'Build steps, stops, finding destinations and kit check attempts in the record',
             'claude-workflow#73'),
-           ('2026-12-03', 'Context cap at 500K on Fable', 'claude-workflow#80'))
+           ('2026-12-03', 'Context cap at 500K on Fable', 'claude-workflow#80'),
+           ('2026-12-03', 'Goal names are one slug', 'claude-workflow#83'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -535,6 +537,9 @@ HEALTH_NEEDLES = (b'"Agent"', b'simplify', b'workflow-log.jsonl', b'karpathy-gui
 SKILL_LOADED = 'Base directory for this skill: '
 SPECS_AND_PLANS = {'spec': 'docs/superpowers/specs/', 'plan': 'docs/superpowers/plans/'}
 GOAL_LINE = re.compile(r'^Goal: *(.+?) *$', re.M)  # plain only, so a plan header's **Goal:** line is never a goal
+GOAL_REMARK = re.compile(r'\s*\([^()]*\)$')
+GOAL_NONE = re.compile(r'none(?![\w-])', re.I)
+GOAL_SLUG = re.compile(r'[\w-]*[^\W_][\w-]*')  # one slug with at least one letter or digit
 
 
 def command_re(name):
@@ -612,7 +617,7 @@ RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
 # Each stage table with its install day, oldest first; the first has none.
 STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED), (PLAN_EFFORT_FROM, RECOMMENDED))
 JSON_VERSION = 1
-CACHE_VERSION = 22
+CACHE_VERSION = 23
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
 GRIDS = {}  # account key -> (timestamps, minute resets) of its readings whose reset parses; report_data sets it first
@@ -1669,16 +1674,29 @@ def read_offers(rec):
             if isinstance(o, dict) and isinstance(o.get('skill'), str) and o.get('outcome') in OFFER_OUTCOMES]
 
 
+def goal_value(value):
+    """A goal value read once, after dropping its backticks, surrounding whitespace and a trailing parenthetical
+    remark: '' for none (null, empty text or text starting with the word "none", any case), else the name without a
+    closing . ! or ? when it is one slug (GOAL_SLUG), else None for no goal at all (a placeholder such as Goal: <name>,
+    a sentence, a value that is neither null nor text)."""
+    if not isinstance(value, str):
+        return '' if value is None else None
+    text = GOAL_REMARK.sub('', value.replace('`', '').strip())
+    if not text or GOAL_NONE.match(text):
+        return ''
+    name = text.rstrip('.!?')
+    return name if GOAL_SLUG.fullmatch(name) else None
+
+
 def goal_name(value):
-    """A goal's name: a string stripped, non-empty and not "none" (any case), else None."""
-    name = value.strip() if isinstance(value, str) else ''
-    return name if name and name.lower() != 'none' else None
+    """A goal's name, by goal_value, else None."""
+    return goal_value(value) or None
 
 
 def goal_lines(text):
-    """The goal_name of each GOAL_LINE in text, in order, leaving out a value starting with '<' (a placeholder quoted
-    from the rules, such as Goal: <name>)."""
-    return [goal_name(value) for value in GOAL_LINE.findall(text) if not value.startswith('<')]
+    """The name of each GOAL_LINE in text by goal_value, None for none, in order, leaving out a line that states no
+    goal (goal_value None)."""
+    return [value or None for value in map(goal_value, GOAL_LINE.findall(text)) if value is not None]
 
 
 def read_backfill(path, stats):
@@ -3317,6 +3335,15 @@ def missing_facts(run):
     return [problem('record_fact_missing', 'record lacks ' + ', '.join(names))] if names else []
 
 
+def goal_problems(run):
+    """A schema 8 record's warning when its goal is not null and goal_value reads it as no goal (a list or number
+    included), so it reads as none."""
+    goal = run['_raw'].get('goal')
+    if run['schema'] < 8 or goal_value(goal) is not None:
+        return []
+    return [problem('goal_not_slug', f'record goal {goal!r} is not one slug, so it reads as none')]
+
+
 def plan_pair_problems(run):
     """A schema 9 plan record's warning naming what its plan pair lacks: the built level, a plan per level, and the
     plan_effort of each plan_simplify and plan_review step."""
@@ -3344,6 +3371,7 @@ def health(projects_root, runs, now, records, pins, spans):
         span = span_of.get(id(r))
         problems = check_run(*span, r, pins) if span else [problem('no_transcript', 'no session transcript found')]
         problems += missing_facts(r)
+        problems += goal_problems(r)
         problems += plan_pair_problems(r)
         finals = [d['report'] for d in span_dispatches(*span)
                   if d['report'] is not None and d['kind'] == 'final_review' and not d['pair']] if span else []

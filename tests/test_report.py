@@ -754,10 +754,10 @@ class Report(unittest.TestCase):
 
     def test_json_exports_a_records_headline_spec_and_goal(self):
         spec = {'project': '/p', 'path': 'docs/superpowers/specs/s.md'}
-        self.records([run_record(schema=8, headline='Runs get titles', spec=spec, goal='UI slice'),
+        self.records([run_record(schema=8, headline='Runs get titles', spec=spec, goal='ui-slice'),
                       run_record(branch='old')])
         new, old = self.json()['runs']  # same date: log order
-        self.assertEqual((new['headline'], new['spec'], new['goal']), ('Runs get titles', spec, 'UI slice'))
+        self.assertEqual((new['headline'], new['spec'], new['goal']), ('Runs get titles', spec, 'ui-slice'))
         self.assertEqual((old['headline'], old['spec'], old['goal']), (None, None, None))
 
     def test_json_takes_a_backfilled_headline_spec_and_goal(self):
@@ -826,6 +826,15 @@ class Report(unittest.TestCase):
         warns = [w for w in self.json()['totals']['health']['warnings'] if w['kind'] == 'record_fact_missing']
         self.assertEqual([w['run'] for w in warns], [{'date': '2026-11-05T12:00:00Z', 'project': '/p', 'branch': 'f'}])
         self.assertIn('headline, spec, goal', warns[0]['text'])
+
+    def test_health_warns_on_a_record_goal_that_is_not_one_slug(self):
+        self.records([run_record(schema=8, branch=b, path='small', headline='h', goal=g)
+                      for b, g in (('bad', 'UI slice'), ('ok', '`ui-slice`.'), ('none', 'none (stated)'), ('null', None),
+                                   ('list', ['x']), ('number', 7))]
+                     + [run_record(schema=7, branch='old', goal='UI slice')])
+        warns = [w for w in self.json()['totals']['health']['warnings'] if w['kind'] == 'goal_not_slug']
+        self.assertEqual([w['run']['branch'] for w in warns], ['bad', 'list', 'number'])
+        self.assertIn("'UI slice'", warns[0]['text'])
 
     def test_a_step_agent_id_is_read_as_a_string_or_null(self):
         steps = [{'step': 'final_review', 'agent_id': 'abc123', 'counts': {}, 'findings': []},
@@ -4550,19 +4559,19 @@ class HealthCheck(Report):
         self.assertEqual(s['context']['handoff_to'], key(os.path.join(self.projects, 'proj', 'bbbb.jsonl')))
 
     def test_json_a_sessions_goal_is_its_last_goal_line(self):
-        self.session([self.says('Path: Full\nGoal: UI slice'), self.says('Now:\nGoal: Brand'),
+        self.session([self.says('Path: Full\nGoal: ui-slice'), self.says('Now:\nGoal: Brand'),
                       self.says('The rule says to state Goal: <name>\nGoal: <name>')], project='proj')
         self.assertEqual(self.by_file('goal'), {'sess-1.jsonl': 'Brand'})
 
     def test_json_a_briefs_goal_line_is_the_started_sessions_goal(self):
-        self.session(self.handoff('Build the thing.\nGoal: UI slice', result='Proposed task_id: t1'),
+        self.session(self.handoff('Build the thing.\nGoal: ui-slice', result='Proposed task_id: t1'),
                      project='proj', sid='aaaa')
-        self.session([self.briefed('Build the thing.\nGoal: UI slice'), self.says('On it.')],
+        self.session([self.briefed('Build the thing.\nGoal: ui-slice'), self.says('On it.')],
                      project='proj', sid='bbbb')
-        self.assertEqual(self.by_file('goal'), {'aaaa.jsonl': None, 'bbbb.jsonl': 'UI slice'})
+        self.assertEqual(self.by_file('goal'), {'aaaa.jsonl': None, 'bbbb.jsonl': 'ui-slice'})
 
     def test_json_an_unstarted_sessions_first_user_rows_goal_line_is_no_goal(self):
-        self.session([user('Task:\nBuild the thing.\nGoal: UI slice', ts=self.ts()), self.says('On it.')],
+        self.session([user('Task:\nBuild the thing.\nGoal: ui-slice', ts=self.ts()), self.says('On it.')],
                      project='proj')
         self.assertEqual(self.by_file('goal'), {'sess-1.jsonl': None})
 
@@ -4583,15 +4592,15 @@ class HealthCheck(Report):
         self.assertEqual(self.run_report('--goals').splitlines(), [f'A\tlast {self.day}\t1 sessions\t0 records'])
 
     def test_json_a_bold_plan_header_goal_is_no_goal(self):
-        self.session([self.says('Goal: UI slice'), self.says('# Plan\n\n**Goal:** Records carry facts')],
+        self.session([self.says('Goal: ui-slice'), self.says('# Plan\n\n**Goal:** Records carry facts')],
                      project='proj')
-        self.assertEqual(self.by_file('goal'), {'sess-1.jsonl': 'UI slice'})
+        self.assertEqual(self.by_file('goal'), {'sess-1.jsonl': 'ui-slice'})
 
     def test_json_goal_none_is_stated_and_takes_no_record_goal(self):
         self.session([self.says('Path: Small\nGoal: none'), self.record_write('c0ffee01')], project='proj')
-        self.records([run_record(head='c0ffee01', schema=8, goal='UI slice')])
+        self.records([run_record(head='c0ffee01', schema=8, goal='ui-slice')])
         data = self.json()
-        self.assertEqual(data['runs'][0]['goal'], 'UI slice')
+        self.assertEqual(data['runs'][0]['goal'], 'ui-slice')
         self.assertIsNone(data['sessions'][0]['goal'])
 
     def test_json_a_session_without_a_goal_line_takes_its_newest_held_records_goal(self):
@@ -4658,6 +4667,35 @@ class HealthCheck(Report):
                       run_record(schema=8, goal=None, date='2026-11-06T12:00:00Z')])
         self.assertEqual(self.run_report('--goals').splitlines(),
                          ['A\tlast 2026-11-06\t1 sessions\t1 records', 'B\tlast 2026-11-05\t0 sessions\t1 records'])
+
+    def test_goals_cleans_junk_goal_names(self):
+        self.session([self.says('Goal: standup-insights'), self.says("Goal: to be confirmed once I've read the list.")],
+                     project='proj', sid='s1')
+        self.session([self.says('Goal: `standup-insights`')], project='proj', sid='s2')
+        self.session([self.says('Goal: mentoring-groups (it would also feed your standup tracking)')],
+                     project='proj', sid='s3')
+        self.session([self.says('Goal: none (neither the brief nor the ledger names a goal)')], project='proj', sid='s4')
+        self.records([run_record(schema=8, goal=' `mentoring-groups` ', date='2026-11-04T12:00:00Z'),
+                      run_record(schema=8, goal='none (stated)', date='2026-11-04T12:00:00Z'),
+                      run_record(schema=8, goal='to be confirmed once I have read it.', date='2026-11-04T12:00:00Z')])
+        self.assertEqual(self.run_report('--goals').splitlines(),
+                         [f'mentoring-groups\tlast {self.day}\t1 sessions\t1 records',
+                          f'standup-insights\tlast {self.day}\t2 sessions\t0 records'])
+        self.assertEqual(self.by_file('goal'), {'s1.jsonl': 'standup-insights', 's2.jsonl': 'standup-insights',
+                                                's3.jsonl': 'mentoring-groups', 's4.jsonl': None})
+
+    def test_goal_lines_clean_the_remark_before_the_backticks_and_read_a_none_sentence_as_none(self):
+        self.assertEqual(REPORTER.goal_lines('Goal: `x` (remark)\nGoal: `<name>`\nGoal: none, nothing fits here.'),
+                         ['x', None])
+        self.assertIsNone(REPORTER.goal_name('<name>'))
+
+    def test_a_goal_name_is_one_slug(self):
+        self.assertEqual([REPORTER.goal_name(v) for v in ('standup-insights.', 'TBD!', '`mentoring-groups (remark)`',
+                                                          'nonesuch', 'none-of-these', 'snake_case_2')],
+                         ['standup-insights', 'TBD', 'mentoring-groups', 'nonesuch', 'none-of-these', 'snake_case_2'])
+        self.assertEqual([REPORTER.goal_name(v) for v in ('to be decided', 'multi account usage', '**bold-name**',
+                                                          '"quoted-name"', 'standup-insights, as before',
+                                                          'x (a) (b)', 'a/b', '-', '__')], [None] * 9)
 
     def test_json_context_ignores_a_subagents_compaction(self):
         sub = [asst('sub', ts='2026-11-05T09:30:03.000Z'),
@@ -5295,9 +5333,9 @@ class HealthCheck(Report):
         rows = self.reviewed('fr', 'Findings: critical=0 important=0 minor=0 unneeded=0',
                              sub_model='claude-fable-5-1', sub_effort='high', subagent_type='final-reviewer',
                              description='Final review')
-        rows += [self.says('Path: Full\nGoal: UI slice')] + self.handoff('Build the next slice, in full')
+        rows += [self.says('Path: Full\nGoal: ui-slice')] + self.handoff('Build the next slice, in full')
         self.kit_run(steps=[dict(self.KIT_STEP, agent_id='kr'), {'step': 'final_review', 'counts': {}, 'findings': []}],
-                     rows=rows, schema=8, headline='Kits get checked', spec=self.SPEC, goal='UI slice')
+                     rows=rows, schema=8, headline='Kits get checked', spec=self.SPEC, goal='ui-slice')
         self.session([self.briefed('Build the next slice, in full'), self.says('ok')], project='proj', sid='sess-3')
         self.session([asst('adv', iterations=[executor(), ADVISOR], ts=self.ts()),
                       hook_row('guard-main-commit.py', decision('ask', 'commit on main'), ts=self.ts()),

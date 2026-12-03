@@ -1,13 +1,15 @@
 """Stop hook: hold a turn's end once when the session is past the context cap with no handoff offer made.
 
-The rule is scripts/workflow-report.py's cap_slips. Reading the session's transcript in file order, the threshold
-starts at CONTEXT_CAP; an offer moves it to the latest context plus OFFER_STEP, but never under the cap, and a
-compaction's summary row puts it back to the cap. An offer is a wrap-up action or an AskUserQuestion option whose
+The rule is scripts/workflow-report.py's cap_slips. Reading the session's transcript in file order, the threshold is
+the larger of the latest call's own model's cap (FABLE_CAP on Fable, else CONTEXT_CAP) and an offer floor, which
+starts at 0, becomes the latest context plus OFFER_STEP at an offer, and returns to 0 at a compaction's summary row,
+so a model switch moves the cap but keeps the floor. An offer is a wrap-up action or an AskUserQuestion option whose
 label OFFER_LABEL matches, a start_session call whose brief starts with HANDOFF_MARKER, or the session's own
 Bash, Edit or Write call that adds a ledger's `Handoff <n>:` line not written earlier in the transcript. When the
 latest context is over the threshold, the hook holds the turn and tells the model to make the offer, naming
-compaction as well from COMPACT_AT. A turn already continuing because of a Stop hook is never held again, so the hold
-happens once.
+compaction as well from the latest model's compaction point (FABLE_COMPACT_AT on Fable, else COMPACT_AT). Unlike the
+reporter, the hook judges live sessions only, so it applies the Fable cap with no date check. A turn already
+continuing because of a Stop hook is never held again, so the hold happens once.
 
 If the hook itself breaks, or the transcript can't be read, the turn ends: a bug here must not stop sessions ending.
 """
@@ -26,8 +28,10 @@ START_SESSION = 'mcp__ccd_session__start_session'
 HANDOFF_MARKER = re.compile(r'^Handoff \d+:')
 LEDGER_HANDOFF = re.compile(r'^(?:[-*] )?(Handoff \d+):', re.M)
 CONTEXT_CAP = 300_000
+FABLE_CAP = 500_000
 OFFER_STEP = 50_000
 COMPACT_AT = 450_000
+FABLE_COMPACT_AT = 650_000
 OFFER_LABEL = re.compile(r'hand[ -]?off|compact', re.I)
 ASK_USER = 'AskUserQuestion'
 
@@ -45,12 +49,13 @@ def num(value):
 
 # Only lines holding one of these can hold a context, an offer or a compaction.
 NEEDLES = (b'"usage"', b'wrap_up', b'AskUserQuestion', b'start_session', b'isCompactSummary')
-CAP_REASON = (f'Context is {{}}K, past the {CONTEXT_CAP // 1000}K cap. Before ending this turn, draft the handoff and '
-              'offer it with a button labelled "Hand off": in the next-step box, or in a question where there is no '
-              'box. A skip means not now.')
-COMPACT_REASON = (f'Context is {{}}K, past {COMPACT_AT // 1000}K. Before ending this turn, offer compaction or the '
-                  'handoff, with buttons labelled "Compact" and "Hand off": in the next-step box, or in a question '
-                  'where there is no box. A skip means not now.')
+# Each takes the latest context and the cap or compaction point that applied, in K.
+CAP_REASON = ('Context is {}K, past the {}K cap. Before ending this turn, draft the handoff and offer it with a button '
+              'labelled "Hand off": in the next-step box, or in a question where there is no box. A skip means not '
+              'now.')
+COMPACT_REASON = ('Context is {}K, past {}K. Before ending this turn, offer compaction or the handoff, with buttons '
+                  'labelled "Compact" and "Hand off": in the next-step box, or in a question where there is no box. A '
+                  'skip means not now.')
 
 
 # Copied from scripts/workflow-report.py: keep them the same.
@@ -69,6 +74,21 @@ def added_handoffs(block):
     old = inp.get('old_string') if name == 'Edit' else None
     kept = set(LEDGER_HANDOFF.findall(old)) if isinstance(old, str) else set()
     return [label for label in dict.fromkeys(LEDGER_HANDOFF.findall(text)) if label not in kept]
+
+
+# Copied from scripts/workflow-report.py: keep them the same.
+def on_model(model, alias):
+    """Whether the model ID is the one alias names, as an alias such as "opus" or as a model ID."""
+    return model.startswith(alias) or model.startswith('claude-' + alias)
+
+
+# Copied from scripts/workflow-report.py: keep them the same.
+def caps(model):
+    """The context cap and compaction point of a call by model: Fable's, else the default ones for any other model or
+    none."""
+    if isinstance(model, str) and on_model(model, 'fable'):
+        return FABLE_CAP, FABLE_COMPACT_AT
+    return CONTEXT_CAP, COMPACT_AT
 
 
 # Copied from scripts/workflow-report.py: keep them the same.
@@ -100,12 +120,12 @@ def is_offer(block, own, ledgered):
                for c in choices or [])
 
 
-def latest_and_threshold(path):
-    """The latest call's context and the threshold it is compared with, reading the transcript in file order.
+def latest_and_floor(path):
+    """The latest call's context, the offer floor and the latest call's model, reading the transcript in file order.
 
     Each assistant row's context is taken as it comes, without the reporter's once-per-message pick by output tokens,
     since a message's rows share their input side."""
-    latest, threshold, ledgered = 0, CONTEXT_CAP, set()
+    latest, model, floor, ledgered = 0, None, 0, set()
     with open(path, 'rb') as transcript:
         for line in transcript:
             if not any(needle in line for needle in NEEDLES):  # Parsing only these keeps a huge transcript fast.
@@ -117,7 +137,7 @@ def latest_and_threshold(path):
             if not isinstance(row, dict):
                 continue
             if row.get('type') == 'user' and row.get('isCompactSummary') is True:
-                threshold = CONTEXT_CAP
+                floor = 0
             message = row.get('message')
             if row.get('type') != 'assistant' or not isinstance(message, dict):
                 continue
@@ -126,14 +146,15 @@ def latest_and_threshold(path):
                 iterations = [i for i in usage.get('iterations') or [] if isinstance(i, dict)]
                 own = [i for i in iterations if i.get('type') == 'message'] if iterations else [usage]
                 latest = context_tokens(own)
+                model = message.get('model')
             # As in the reporter, a fork's copied ledger write is no offer; every block is read, so each label counts
             # once.
             mine = own_row(row, path)
             offers = [isinstance(block, dict) and is_offer(block, mine, ledgered)
                       for block in message.get('content') or []]
             if any(offers):
-                threshold = max(CONTEXT_CAP, latest + OFFER_STEP)
-    return latest, threshold
+                floor = latest + OFFER_STEP
+    return latest, floor, model
 
 
 # Copied from hooks/guard-main-commit.py: keep them the same.
@@ -156,9 +177,11 @@ def main():
         path = payload['transcript_path']
         if WINDOWS:  # C:\x\session.jsonl and /c/x/session.jsonl both read as C:/x/session.jsonl
             path = native_drive(path.replace('\\', '/'))
-        latest, threshold = latest_and_threshold(path)
-        if latest > threshold:
-            reason = (COMPACT_REASON if latest >= COMPACT_AT else CAP_REASON).format(latest // 1000)
+        latest, floor, model = latest_and_floor(path)
+        cap, compact_at = caps(model)
+        if latest > max(cap, floor):
+            reason = (COMPACT_REASON.format(latest // 1000, compact_at // 1000) if latest >= compact_at
+                      else CAP_REASON.format(latest // 1000, cap // 1000))
             # Unbuffered, so a closed pipe fails here and not as a nonzero exit while Python shuts down.
             os.write(1, json.dumps({'decision': 'block', 'reason': reason}).encode() + b'\n')
     except Exception:  # A broken hook must not stop a session from ending.

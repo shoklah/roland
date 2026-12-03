@@ -379,7 +379,8 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-11-29', 'Lean agent start: tool lists, no CLAUDE.md at start, project rules read first',
             'claude-workflow#72'),
            ('2026-11-30', 'Build steps, stops, finding destinations and kit check attempts in the record',
-            'claude-workflow#73'))
+            'claude-workflow#73'),
+           ('2026-12-03', 'Context cap at 500K on Fable', 'claude-workflow#80'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -389,6 +390,8 @@ PAST_PINS = {'final-reviewer': [(CHANGE_DAYS['claude-workflow#22'], 'fable', 'hi
 # CAP_OFFER_FROM, the day the context cap hook was installed, is copied in tests/test_report.py, whose
 # test_json_exports_the_dated_workflow_changes ties the copy to the row it reads here: keep them the same.
 CAP_OFFER_FROM = CHANGE_DAYS['claude-workflow#34']
+# The day the Fable context cap was installed: a Fable call from it on is judged by FABLE_CAP.
+FABLE_CAP_FROM = CHANGE_DAYS['claude-workflow#80']
 # STAGES_BY_PACE_FROM, the day the stages by pace were installed, is copied in tests/test_report.py: keep them the same.
 STAGES_BY_PACE_FROM = CHANGE_DAYS['claude-workflow#57']
 # PLAN_EFFORT_FROM, the day the plan seat gained its effort, is copied in tests/test_report.py: keep them the same.
@@ -452,11 +455,14 @@ LEDGER_HANDOFF = re.compile(r'^(?:[-*] )?(Handoff \d+):', re.M)
 STARTED_OR_PROPOSED = re.compile(r'session_id: local_|task_id: task_')
 # The session id a start_session result names.
 SESSION_ID = re.compile(r'session_id: (local_[\w-]+)')
-# The context cap in claude-md/agentic-workflow.md's **Context cap** bullet, and what a handoff offer is and how far
-# it moves the next one's threshold, copied in hooks/remind-context-cap.py: keep them the same.
+# The context cap in claude-md/agentic-workflow.md's **Context cap** bullet, FABLE_CAP and FABLE_COMPACT_AT its
+# values on Fable, and what a handoff offer is and how far it moves the next one's threshold, copied in
+# hooks/remind-context-cap.py: keep them the same.
 CONTEXT_CAP = 300_000
+FABLE_CAP = 500_000
 OFFER_STEP = 50_000
 COMPACT_AT = 450_000
+FABLE_COMPACT_AT = 650_000
 OFFER_LABEL = re.compile(r'hand[ -]?off|compact', re.I)
 ASK_USER = 'AskUserQuestion'
 OVER_CAP_CALLS = 50
@@ -778,7 +784,7 @@ class Transcripts:
         self.tool_ids = shared.tool_ids if shared else set()
         self.result_ids = shared.result_ids if shared else set()
         self.main_calls = 0
-        self.contexts = []  # (timestamp, context_tokens) of each counted message of a main transcript, in file order
+        self.contexts = []  # (timestamp, context_tokens, model) of each counted main transcript message, in file order
         self.start_context = None  # the first nonzero context of a counted message, None when none had one
         self.tool_results = dict.fromkeys(TOOL_CLASSES, 0)  # main transcript tool results' characters, by call class
         self.calls = []  # (class, file, timestamp) of each main transcript tool call, in file order
@@ -854,7 +860,7 @@ class Transcripts:
         if self.start_context is None:
             self.start_context = context or None
         if main:
-            self.contexts.append((timestamp, context))
+            self.contexts.append((timestamp, context, model))
 
     def pick_spend(self, row, kept, file_spend, phase, main, account):
         """Count an assistant row's own iterations now, in phase, and in a main transcript its context, when it has no
@@ -1324,15 +1330,30 @@ def unit_notes(tr):
     return {'notes': tr.notes, 'changed': tr.changed, 'missing': tr.missing}
 
 
+# Copied in hooks/remind-context-cap.py: keep them the same.
+def caps(model):
+    """The context cap and compaction point of a call by model: Fable's, else the default ones for any other model or
+    none."""
+    if isinstance(model, str) and on_model(model, 'fable'):
+        return FABLE_CAP, FABLE_COMPACT_AT
+    return CONTEXT_CAP, COMPACT_AT
+
+
+def cap_at(model, timestamp):
+    """The context cap of a call by model at timestamp: its model's (caps) from FABLE_CAP_FROM, else CONTEXT_CAP."""
+    return caps(model)[0] if (timestamp or '')[:10] >= FABLE_CAP_FROM else CONTEXT_CAP
+
+
 def context_facts(contexts, events):
     """The context of a unit's main calls, contexts as Transcripts collects them: how many, their sum, median and
-    largest, whether one is over CONTEXT_CAP, the calls after the first one over it timed at or before the first handoff
-    or compact event at or after it, and that first handoff's time; None with no call. events are the main
-    transcripts' own, so a subagent's compaction ends nothing."""
+    largest, whether one is over its own model's cap (cap_at), the calls after the first one over it timed at or
+    before the first handoff or compact event at or after it, but for one at or under a cap raised above CONTEXT_CAP,
+    and that first handoff's time; None with no call. events are the main transcripts' own, so a subagent's compaction
+    ends nothing."""
     if not contexts:
         return None
-    tokens = [n for _, n in contexts]
-    over = next((i for i, n in enumerate(tokens) if n > CONTEXT_CAP), None)
+    tokens = [n for _, n, _ in contexts]
+    over = next((i for i, (t, n, model) in enumerate(contexts) if n > cap_at(model, t)), None)
     calls_over_cap, handoff = 0, None
     if over is not None:
         start = contexts[over][0] or ''
@@ -1340,7 +1361,9 @@ def context_facts(contexts, events):
                  if kind in ('handoff', 'compact') and timestamp >= start]
         end = min((timestamp for timestamp, _ in later), default=None)
         handoff = min((timestamp for timestamp, kind in later if kind == 'handoff'), default=None)
-        calls_over_cap = sum(1 for timestamp, _ in contexts[over + 1:] if end is None or (timestamp or '') <= end)
+        calls_over_cap = sum(1 for timestamp, n, model in contexts[over + 1:]
+                             if (end is None or (timestamp or '') <= end)
+                             and not n <= cap_at(model, timestamp) > CONTEXT_CAP)
     return {'calls': len(tokens), 'tokens': sum(tokens), 'median_tokens': statistics.median(tokens),
             'max_tokens': max(tokens), 'over_cap': over is not None, 'calls_over_cap': calls_over_cap,
             'handoff': handoff}
@@ -1349,20 +1372,21 @@ def context_facts(contexts, events):
 def cap_slips(contexts, events):
     """The turn ends past the threshold with no handoff offer, as (the turn end's timestamp, the tokens of the last
     context at or before it), contexts as Transcripts collects them and events a main transcript's own. The threshold
-    starts at CONTEXT_CAP, becomes the latest context plus OFFER_STEP, but never under the cap, at an offer or a
-    handoff, and returns to the cap at a compaction; a held turn end or one before CAP_OFFER_FROM is no slip."""
+    is the larger of the latest call's own cap (cap_at) and a floor, which starts at 0, becomes the latest context plus
+    OFFER_STEP at an offer or a handoff, and returns to 0 at a compaction; a held turn end or one before CAP_OFFER_FROM
+    is no slip."""
     # Sorted by time, stable, a context before an event of the same time; a context can lack one.
-    timeline = sorted([(t or '', 0, None, n) for t, n in contexts] + [(t or '', 1, k, v) for t, k, v in events],
-                      key=lambda item: item[:2])
-    latest, threshold, slips = 0, CONTEXT_CAP, []
+    timeline = sorted([(t or '', 0, None, (n, cap_at(model, t))) for t, n, model in contexts]
+                      + [(t or '', 1, k, v) for t, k, v in events], key=lambda item: item[:2])
+    latest, cap, floor, slips = 0, CONTEXT_CAP, 0, []
     for timestamp, _, kind, value in timeline:
         if kind is None:
-            latest = value
+            latest, cap = value
         elif kind in ('offer', 'handoff'):
-            threshold = max(CONTEXT_CAP, latest + OFFER_STEP)
+            floor = latest + OFFER_STEP
         elif kind == 'compact':
-            threshold = CONTEXT_CAP
-        elif kind == 'turn_end' and not value and timestamp[:10] >= CAP_OFFER_FROM and latest > threshold:
+            floor = 0
+        elif kind == 'turn_end' and not value and timestamp[:10] >= CAP_OFFER_FROM and latest > max(cap, floor):
             slips.append((timestamp, latest))
     return slips
 

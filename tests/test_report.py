@@ -37,6 +37,7 @@ CAP_OFFER_FROM = '2026-11-12'
 STAGES_BY_PACE_FROM = '2026-11-17'  # CHANGE_DAYS['claude-workflow#57'] in scripts/workflow-report.py: keep them the same.
 PLAN_EFFORT_FROM = '2026-11-23'  # CHANGE_DAYS['claude-workflow#67'] in scripts/workflow-report.py: keep them the same.
 LEAN_START_FROM = '2026-11-29'  # CHANGE_DAYS['claude-workflow#72'] in scripts/workflow-report.py: keep them the same.
+FABLE_CAP_FROM = '2026-12-03'  # CHANGE_DAYS['claude-workflow#80'] in scripts/workflow-report.py: keep them the same.
 
 
 # Copied from scripts/workflow-report.py's unit_key, so the tests compute keys apart from the script: keep them the same.
@@ -1021,6 +1022,10 @@ class Report(unittest.TestCase):
         # and the plan pairs measure's
         self.assertIn({'date': '2026-11-22', 'title': 'Plan pairs: plan writing at medium and xhigh on the same spec',
                        'ref': 'claude-workflow#62'}, changes)
+        # and the Fable context cap's
+        self.assertEqual(REPORTER.FABLE_CAP_FROM, FABLE_CAP_FROM)
+        self.assertIn({'date': FABLE_CAP_FROM, 'title': 'Context cap at 500K on Fable', 'ref': 'claude-workflow#80'},
+                      changes)
 
     def test_html_page_is_self_contained_and_escaped(self):
         step = {'step': 'final_review', 'counts': {'critical': 0, 'important': 1, 'minor': 0, 'unneeded': 0},
@@ -4813,10 +4818,10 @@ class HealthCheck(Report):
 
     CAP_NOW = ('--now', '2026-11-13T00:00:00Z')  # after CAP_OFFER_FROM's rows
 
-    def context(self, tokens, *blocks):
-        """A main-session message of tokens input tokens on CAP_OFFER_FROM, holding the tool calls blocks."""
-        self.day = CAP_OFFER_FROM
-        return asst(f'c-{self.clock}', list(blocks) or None, u=usage(None, tokens, 0), ts=self.ts())
+    def context(self, tokens, *blocks, model='claude-opus-5-5', day=CAP_OFFER_FROM):
+        """A main-session message by model of tokens input tokens on day, holding the tool calls blocks."""
+        self.day = day
+        return asst(f'c-{self.clock}', list(blocks) or None, model=model, u=usage(None, tokens, 0), ts=self.ts())
 
     def offer(self, label='Yes, hand off', ask='Hand off now?', labels=None):
         """A wrap-up call whose ask is ask and whose action labels are labels, else label alone."""
@@ -4920,7 +4925,7 @@ class HealthCheck(Report):
 
     def test_turn_ends_before_the_install_day_are_no_slips(self):
         rows = [self.context(310_000), self.turn_end()]
-        before = (datetime.date.fromisoformat(CAP_OFFER_FROM) - datetime.timedelta(days=1)).isoformat()
+        before = self.day_before(CAP_OFFER_FROM)
         self.session([dict(row, timestamp=before + row['timestamp'][10:]) for row in rows])
         self.assertEqual(self.cap_warns(), [])
 
@@ -4967,6 +4972,88 @@ class HealthCheck(Report):
         del late['timestamp']
         self.session(self.two_slips() + [late])
         self.assertEqual(self.cap_warns(), self.slips(2, 377))
+
+    FABLE = 'claude-fable-5-2'
+    OPUS = 'claude-opus-5-5'
+
+    @staticmethod
+    def day_before(day):
+        return (datetime.date.fromisoformat(day) - datetime.timedelta(days=1)).isoformat()
+
+    def test_cap_at_is_500k_on_fable_from_its_install_day(self):
+        day = FABLE_CAP_FROM
+        self.assertEqual(REPORTER.cap_at(self.FABLE, day + 'T00:00:00Z'), 500_000)
+        self.assertEqual(REPORTER.cap_at(self.FABLE, self.day_before(day) + 'T23:59:59Z'), 300_000)
+        self.assertEqual(REPORTER.cap_at(self.OPUS, day + 'T00:00:00Z'), 300_000)
+        self.assertEqual(REPORTER.cap_at('', day + 'T00:00:00Z'), 300_000)
+        self.assertEqual(REPORTER.cap_at('<synthetic>', day + 'T00:00:00Z'), 300_000)
+        self.assertEqual(REPORTER.cap_at(self.FABLE, None), 300_000)
+
+    def fable_slips(self, *calls, day=None):
+        """cap_slips over calls, each (model, tokens) for a context or a bare event kind, timed in order on day
+        (FABLE_CAP_FROM by default), then one turn end."""
+        day = day or FABLE_CAP_FROM
+        contexts, events = [], []
+        for i, call in enumerate(calls + ('turn_end',), 1):
+            t = f'{day}T10:00:{i:02d}.000Z'
+            if isinstance(call, tuple):
+                contexts.append((t, call[1], call[0]))
+            else:
+                events.append((t, call, False))
+        return REPORTER.cap_slips(contexts, events)
+
+    def test_cap_slips_judge_each_call_by_its_own_models_cap(self):
+        self.assertEqual(len(self.fable_slips((self.FABLE, 500_001))), 1)
+        self.assertEqual(self.fable_slips((self.OPUS, 350_000), (self.FABLE, 350_000)), [])
+        self.assertEqual(len(self.fable_slips((self.FABLE, 400_000), (self.OPUS, 400_000))), 1)
+        before = self.day_before(FABLE_CAP_FROM)
+        self.assertEqual(len(self.fable_slips((self.FABLE, 350_000), day=before)), 1)
+
+    def test_cap_slips_an_offer_raises_the_floor_over_the_fable_cap(self):
+        self.assertEqual(self.fable_slips((self.OPUS, 480_000), 'offer', (self.FABLE, 520_000)), [])
+        self.assertEqual(len(self.fable_slips((self.OPUS, 480_000), 'offer', (self.FABLE, 531_000))), 1)
+
+    def test_cap_slips_a_compaction_drops_the_floor_to_the_fable_cap(self):
+        self.assertEqual(self.fable_slips((self.FABLE, 600_000), 'offer', 'compact', (self.FABLE, 450_000)), [])
+        self.assertEqual(len(self.fable_slips((self.FABLE, 600_000), 'offer', 'compact', (self.FABLE, 500_001))), 1)
+
+    def test_context_facts_judge_each_call_by_its_own_models_cap(self):
+        day = FABLE_CAP_FROM
+        def over(model, on):
+            return REPORTER.context_facts([(f'{on}T10:00:0{i}.000Z', 400_000, model) for i in (1, 2)], [])['over_cap']
+        self.assertEqual((over(self.FABLE, day), over(self.OPUS, day), over(self.FABLE, self.day_before(day))),
+                         (False, True, True))
+
+    def test_calls_over_cap_skip_a_call_under_its_raised_cap(self):
+        def facts(*calls, on=FABLE_CAP_FROM):
+            found = REPORTER.context_facts([(f'{on}T10:00:0{i}.000Z', n * 1000, model)
+                                            for i, (model, n) in enumerate(calls, 1)], [])
+            return found['over_cap'], found['calls_over_cap']
+        F, O = self.FABLE, self.OPUS
+        self.assertEqual(facts((F, 400), (O, 400)), (True, 0))
+        self.assertEqual(facts((O, 310), (F, 320), (F, 320), (F, 320)), (True, 0))
+        self.assertEqual(facts((O, 310), (F, 320), (O, 330)), (True, 1))
+        # before the install day every call keeps the default cap and counts as before
+        self.assertEqual(facts((F, 310), (F, 320), (F, 330), on=self.day_before(FABLE_CAP_FROM)), (True, 2))
+
+    def fable_session(self, model, day):
+        """A main session of two 400K calls by model and a turn end, on day; its --health cap warnings and its
+        --json context's over_cap."""
+        self.session([self.context(400_000, model=model, day=day), self.context(400_000, model=model, day=day),
+                      self.turn_end()])
+        now = ('--now', (datetime.date.fromisoformat(day) + datetime.timedelta(days=1)).isoformat() + 'T00:00:00Z')
+        [session] = self.json(*now)['sessions']
+        return self.cap_warns(self.run_report('--health', *now)), session['context']['over_cap']
+
+    def test_a_fable_session_at_400k_is_under_its_cap(self):
+        self.assertEqual(self.fable_session(self.FABLE, FABLE_CAP_FROM), ([], False))
+
+    def test_an_opus_session_at_400k_is_over_its_cap(self):
+        self.assertEqual(self.fable_session(self.OPUS, FABLE_CAP_FROM), (self.slips(1, 400), True))
+
+    def test_a_fable_session_before_the_fable_cap_is_over_the_old_cap(self):
+        self.assertEqual(self.fable_session(self.FABLE, self.day_before(FABLE_CAP_FROM)),
+                         (self.slips(1, 400), True))
 
     def test_health_and_brief_default_to_the_last_seven_days(self):
         self.records([run_record(branch='old-branch', date='2026-10-20T12:00:00Z',

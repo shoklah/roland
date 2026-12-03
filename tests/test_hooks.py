@@ -165,6 +165,7 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
             '! git commit -m x',
             'git add . && git commit -m x > /dev/null 2>&1',
             'x=$(git commit -m y)',
+            'git add . && \\\ngit commit -m x',  # The shell drops a backslash-newline before it reads words.
         ]
         for command in cases:
             with self.subTest(command=command):
@@ -181,6 +182,8 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
             ('main', 'cd sub && git commit -m x'),
             ('sub', 'git commit -m x'),
             ('plain', 'cd @main@; git status; git commit -m x'),
+            # An escaped > is no redirect, so its & is a background job and the cd after it runs in this shell.
+            ('feature', 'echo x\\>& cd @main@; git commit -m x'),
         ]
         for cwd, command in cases:
             with self.subTest(cwd=cwd, command=command):
@@ -228,6 +231,15 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
                 out = self.run_guard(command, cwd='main')
                 self.assertEqual(out and out['permissionDecision'], 'ask')
                 self.assertIn("can't tell", out['permissionDecisionReason'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows collapses a .. before following a symlink, as the guard reads it')
+    def test_git_dash_c_follows_a_symlink_before_its_dot_dot(self):
+        link = os.path.join(self.dirs['root'], 'to-sub')
+        make_link(self.dirs['sub'], link)
+        self.addCleanup(os.remove, link)
+        out = self.run_guard('git -C @root@/to-sub/.. commit -m x', cwd='feature')
+        self.assertEqual(out and out['permissionDecision'], 'ask')
+        self.assertIn("'main'", out['permissionDecisionReason'])
 
     def test_asks_after_a_cd_pushd_or_popd_it_cannot_follow(self):
         # The guard keeps no directory stack, and bash and zsh disagree on a bare pushd, on two paths (zsh's string
@@ -346,6 +358,130 @@ class StopsCommitsOnProtectedBranches(RepoFixture):
         guard.WINDOWS = False
         self.assertEqual(guard.resolve(self.dirs['plain'], self.dirs['plain'], {}), os.path.normpath(self.dirs['plain']))
 
+    def test_asks_after_eval_or_a_subshell_moves_the_folder_or_branch(self):
+        # eval runs in this shell, and a branch is repository state, so neither is undone afterwards.
+        cases = [
+            ('feature', 'eval "cd @main@"; git commit -m x', "'main'"),
+            ('main', 'pushd @feature@; eval popd; git commit -m x', "can't tell"),
+            ('feature', '(git checkout main); git commit -m x', "'main'"),
+            ('feature', "bash -c 'git checkout main'; git commit -m x", "'main'"),
+            ('main', "bash -c 'cd @feature@'; git commit -m x", "'main'"),  # A child shell's folder is its own.
+            ('main', '(cd @feature@; git checkout main); git -C @feature@ commit -m x', "'main'"),
+            # A checkout after && counts only while its chain goes on, so the ) leaves it unknown.
+            ('main', '(cd @feature@ && git checkout main); git -C @feature@ commit -m x', "can't tell"),
+            # Eval text that leaves a ( open is a syntax error: zsh runs none of it, bash the lines before the error.
+            ('main', 'eval "(cd @feature@"; git commit -m x', "can't parse"),
+            ('main', 'eval "cd @feature@\n("; git commit -m x', "can't parse"),
+            ('feature', 'B=@main@; eval "B=@feature@\n("; git -C "$B" commit -m x', "can't parse"),
+            ('main', 'eval "git checkout -b new-work\n("; git commit -m x', "can't parse"),
+            # ) restores the variables an eval shares with this shell.
+            ('feature', 'B=@main@; eval "(B=@feature@)"; git -C "$B" commit -m x', "'main'"),
+            # eval's text with the variables the guard knows filled in; one still holding a $ or a ` can do anything.
+            ('feature', 'X="cd @main@"; eval "$X"; git commit -m x', "'main'"),
+            ('feature', 'eval "$(echo cd @main@)"; git commit -m x', "can't tell"),
+            ('feature', 'eval "`echo cd @main@`"; git commit -m x', "can't tell"),
+            ('feature', 'eval "$(echo cd @main@) && git commit -m x"', "can't tell"),
+            ('main', 'eval "git commit -m $MSG"', "can't tell"),
+        ]
+        for cwd, command, reason in cases:
+            with self.subTest(cwd=cwd, command=command):
+                out = self.run_guard(command, cwd=cwd)
+                self.assertEqual(out and out['permissionDecision'], 'ask')
+                self.assertIn(reason, out['permissionDecisionReason'])
+
+    def test_asks_after_a_folder_change_the_shell_may_not_make(self):
+        # zsh's chdir is cd, bash has none. After && or || a change may not run; in a pipeline or behind & it runs in a
+        # subshell (in bash, and in zsh but for a pipeline's last part); inside if, do or { } it depends on a test or a pipe.
+        cases = [
+            ('feature', 'chdir @main@ && git commit -m x'),
+            ('main', 'cd @feature@ | cat; git commit -m x'),
+            ('main', 'cd @feature@ |& cat; git commit -m x'),
+            ('main', 'cd @feature@ 2>&1 | cat; git commit -m x'),
+            ('main', 'echo x | cd @feature@; git commit -m x'),
+            ('main', 'cd @feature@ & git commit -m x'),
+            ('main', 'cd @feature@ &| git commit -m x'),
+            ('main', 'cd @feature@ &; git commit -m x'),
+            ('main', 'cd @feature@ &>/dev/null && git commit -m x'),
+            ('main', 'false && cd @feature@; git commit -m x'),
+            ('main', 'true || cd @feature@; git commit -m x'),
+            ('main', 'git status &&\ncd @feature@\ngit commit -m x'),
+            ('main', 'false && eval "cd @feature@"; git commit -m x'),
+            ('main', 'if false; then cd @feature@; fi; git commit -m x'),
+            ('main', 'for d in a; do cd @feature@; done; git commit -m x'),
+            ('main', '{ cd @feature@; } | cat; git commit -m x'),
+            ('main', '{\ncd @feature@\n} | cat; git commit -m x'),
+            ('main', 'for d in a\ndo\ncd @feature@\ndone; git commit -m x'),
+            ('main', 'git checkout -b new-work && cd sub && git commit -m x'),
+            ('main', 'false && \\\n  cd @feature@; git commit -m x'),
+            ('main', 'true || \\\n  cd @feature@; git commit -m x'),
+            ('main', 'echo x | \\\n  cd @feature@; git commit -m x'),
+            # Blanks between an operator and the newline after it leave one operator.
+            ('main', 'false && \ncd @feature@; git commit -m x'),
+            ('main', 'true || \ncd @feature@; git commit -m x'),
+            ('main', 'echo x | \ncd @feature@; git commit -m x'),
+            ('main', 'false &&\n \ncd @feature@; git commit -m x'),
+            ('main', 'false &&\r\ncd @feature@; git commit -m x'),
+            # A $( ) inside a command neither starts nor ends a command.
+            ('main', 'false && $(true) cd @feature@; git commit -m x'),
+            ('main', 'cd @feature@ >$(tty) | cat; git commit -m x'),
+            # bash sends a whole && / || list behind a & to the background.
+            ('main', 'cd @feature@ && npm run dev &\ngit commit -m x'),
+            ('main', 'cd @feature@ && true & git commit -m x'),
+            ('main', 'cd @feature@ || true & git commit -m x'),
+            ('main', 'pushd @feature@ && make & git commit -m x'),
+            ('main', 'eval "cd @feature@ && true &"; git commit -m x'),
+            ('main', 'cd @feature@ && { true; true; } & git commit -m x'),
+            ('main', 'cd @feature@ && (true; true) & git commit -m x'),
+            # A function's or coproc's { opens a block, and a closer that is only an argument closes none.
+            ('main', 'function f { :; }; if false; then cd @feature@; fi; git commit -m x'),
+            ('main', 'function f {\n  cd @feature@\n}\ngit commit -m x'),
+            ('main', 'coproc p { cat; }; if false; then cd @feature@; fi; git commit -m x'),
+            ('main', 'command -v fi; if false; then cd @feature@; fi; git commit -m x'),
+            ('main', 'if false; then command -v fi; cd @feature@; fi; git commit -m x'),
+        ]
+        for cwd, command in cases:
+            with self.subTest(cwd=cwd, command=command):
+                out = self.run_guard(command, cwd=cwd)
+                self.assertEqual(out and out['permissionDecision'], 'ask')
+                self.assertIn("can't tell", out['permissionDecisionReason'])
+
+    def test_asks_after_a_checkout_the_shell_may_not_make(self):
+        # A checkout after &&, || or a pipe, or inside if, do or { }, counts only while its && chain goes on; one in a
+        # list behind a & or before a pipe may not be done when the next command runs.
+        cases = [
+            'false && git checkout -b nw; git commit -m x',
+            'if false; then git checkout -b nw; fi; git commit -m x',
+            '(false && git checkout -b nw); git commit -m x',
+            '(if false; then git checkout -b nw; fi); git commit -m x',
+            "bash -c 'false && git checkout -b nw'; git commit -m x",
+            'eval "false && git checkout -b nw"; git commit -m x',
+            'git stash && (git checkout -b nw || true) && git commit -m x',
+            'false && git checkout -b nw\ngit commit -m x',
+            'false && git checkout -b nw || git commit -m x',
+            '(git checkout -b nw) & git commit -m x',
+            'git checkout -b nw && true & git commit -m x',
+            '(git checkout -b nw) | cat; git commit -m x',
+            'git checkout -b nw || git commit -m x',
+        ]
+        for command in cases:
+            with self.subTest(command=command):
+                out = self.run_guard(command, cwd='main')
+                self.assertEqual(out and out['permissionDecision'], 'ask')
+                self.assertIn("can't tell", out['permissionDecisionReason'])
+
+    def test_a_comment_runs_to_the_end_of_its_line(self):
+        # A # starting a word, outside quotes, comments out the rest of its line, a trailing backslash included.
+        cases = [
+            ('echo hi # note \\\ngit commit -m x', "'main'"),
+            ('false && # note\ncd @feature@; git commit -m x', "can't tell"),
+            ('false &&\n# note\ncd @feature@; git commit -m x', "can't tell"),
+        ]
+        for command, reason in cases:
+            with self.subTest(command=command):
+                out = self.run_guard(command, cwd='main')
+                self.assertEqual(out and out['permissionDecision'], 'ask')
+                self.assertIn(reason, out['permissionDecisionReason'])
+
 
 class FolderVariablesSetInTheSameCommand(RepoFixture):
     """Real sessions write `B=/path; git -C "$B" commit`. Prompting on those was a false alarm on branches."""
@@ -424,8 +560,10 @@ class LeavesEverythingElseAlone(RepoFixture):
             ('main', 'git checkout -b new-work && git commit -m x'),
             ('main', 'git checkout -B new-work && git commit -m x'),
             ('main', 'git switch -c new-work && git commit -m x'),
+            ('main', 'git add . && git checkout -b new-work && git commit -m x'),
+            ('main', 'git stash && git switch -c new-work &&\ngit commit -m x'),
             ('main', 'git switch in-worktree && git commit -m x'),
-            ('main', 'git checkout -b new-work && cd sub && git commit -m x'),
+            ('main', 'git checkout -b new-work; cd sub && git commit -m x'),
             ('main', 'cd @feature@ && git commit -m x'),
             ('main', 'git -C @feature@ commit -m x'),
             ('main', 'cd @root@/no-such-dir; cd @feature@ && git commit -m x'),
@@ -441,10 +579,32 @@ class LeavesEverythingElseAlone(RepoFixture):
             ('main', 'cd @feature@ > /dev/null && git commit -m x'),
             ('main', 'cd @feature@ # note\ngit commit -m x'),
             ('main', 'cd -L @feature@ && git commit -m x'),
+            ('main', 'git -C @feature@ commit -m x # see (1'),  # A ( in a comment leaves nothing open.
         ]
         for cwd, command in cases:
             with self.subTest(cwd=cwd, command=command):
                 self.assertIsNone(self.decision(command, cwd=cwd))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX only: Windows collapses a .. before following a symlink, as the guard reads it')
+    def test_git_dash_c_through_a_symlink_into_a_feature_checkout(self):
+        inner = os.path.join(self.dirs['feature'], 'inner')
+        link = os.path.join(self.dirs['sub'], 'to-feature')
+        os.mkdir(inner)
+        self.addCleanup(os.rmdir, inner)
+        make_link(inner, link)
+        self.addCleanup(os.remove, link)
+        self.assertIsNone(self.decision('git -C sub/to-feature/.. commit -m x', cwd='main'))
+
+    def test_folder_changes_the_shell_always_makes(self):
+        cases = [
+            'git status | cat; cd @feature@ && git commit -m x',
+            'cd @feature@ && git log | cat && git commit -m x',
+            'cd @feature@ 2>&1 && git commit -m x',
+            'if true; then true; fi; cd @feature@ && git commit -m x',
+        ]
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertIsNone(self.decision(command, cwd='main'))
 
     def test_commands_that_only_mention_commit_on_main(self):
         cases = [
@@ -481,6 +641,17 @@ class LeavesEverythingElseAlone(RepoFixture):
                 p = subprocess.run([PYTHON, '-I', GUARD], input=text, capture_output=True, text=True,
                                    encoding='utf-8', timeout=20, env=CLEAN_ENV)
                 self.assertEqual((p.returncode, p.stdout), (0, ''))
+
+    def test_eval_and_subshell_moves_off_main(self):
+        cases = [
+            'eval "cd @feature@"; git commit -m x',
+            'X="cd @feature@"; eval "$X"; git commit -m x',
+            '(git checkout -b new-work); git commit -m x',
+            "bash -c 'git switch -c new-work'; git commit -m x",
+        ]
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertIsNone(self.decision(command, cwd='main'))
 
 
 class SessionStart(unittest.TestCase):
@@ -667,12 +838,13 @@ class SettingsSnippet(unittest.TestCase):
 
 
 class ContextCapHook(unittest.TestCase):
-    CAP_REASON = ('Context is {}K, past the 300K cap. Before ending this turn, draft the handoff and offer it with a '
+    CAP_REASON = ('Context is {}K, past the {}K cap. Before ending this turn, draft the handoff and offer it with a '
                   'button labelled "Hand off": in the next-step box, or in a question where there is no box. A skip '
                   'means not now.')
-    COMPACT_REASON = ('Context is 450K, past 450K. Before ending this turn, offer compaction or the handoff, with '
+    COMPACT_REASON = ('Context is {}K, past {}K. Before ending this turn, offer compaction or the handoff, with '
                       'buttons labelled "Compact" and "Hand off": in the next-step box, or in a question where there '
                       'is no box. A skip means not now.')
+    COMPACTION = {'type': 'user', 'isCompactSummary': True, 'message': {'role': 'user', 'content': 'summary'}}
 
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix='context-cap-test-')
@@ -680,11 +852,12 @@ class ContextCapHook(unittest.TestCase):
         self.path = os.path.join(self.root, 'session.jsonl')
         self.ids = 0
 
-    def assistant(self, tokens, *content, usage=None):
+    def assistant(self, tokens, *content, usage=None, model='claude-opus-5-5'):
         self.ids += 1
         usage = usage or {'input_tokens': tokens, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0,
                           'output_tokens': 1}
-        return {'type': 'assistant', 'message': {'id': f'msg_{self.ids}', 'usage': usage, 'content': list(content)}}
+        return {'type': 'assistant', 'message': {'id': f'msg_{self.ids}', 'model': model, 'usage': usage,
+                                                 'content': list(content)}}
 
     @staticmethod
     def call(name, **tool_input):
@@ -715,7 +888,7 @@ class ContextCapHook(unittest.TestCase):
         self.assertEqual(self.run_hook([self.assistant(299_999)]), (0, ''))
 
     def test_holds_past_the_cap_with_no_offer(self):
-        self.assert_holds(self.run_hook([self.assistant(377_400)]), self.CAP_REASON.format(377))
+        self.assert_holds(self.run_hook([self.assistant(377_400)]), self.CAP_REASON.format(377, 300))
 
     def test_says_nothing_within_the_step_after_an_offer(self):
         rows = [self.assistant(310_000, self.wrap_up('Yes, hand off')), self.assistant(359_000)]
@@ -724,10 +897,10 @@ class ContextCapHook(unittest.TestCase):
     def test_holds_again_a_step_past_the_last_offer(self):
         rows = [self.assistant(310_000, self.wrap_up('Yes, hand off')), self.assistant(359_000),
                 self.assistant(361_000)]
-        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(361))
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(361, 300))
 
     def test_names_compaction_from_450k(self):
-        self.assert_holds(self.run_hook([self.assistant(450_000)]), self.COMPACT_REASON)
+        self.assert_holds(self.run_hook([self.assistant(450_000)]), self.COMPACT_REASON.format(450, 450))
 
     def test_a_question_dialog_offer_counts(self):
         question = self.call('AskUserQuestion', questions=[{'question': 'Next?', 'options': [
@@ -752,25 +925,57 @@ class ContextCapHook(unittest.TestCase):
 
     def test_holds_when_a_grep_only_reads_a_handoff_line(self):
         grep = self.call('Bash', command="grep -n 'Handoff 1:' ~/.claude/workflow-archive/run.md")
-        self.assert_holds(self.run_hook([self.assistant(310_000, grep)]), self.CAP_REASON.format(310))
+        self.assert_holds(self.run_hook([self.assistant(310_000, grep)]), self.CAP_REASON.format(310, 300))
 
     def test_holds_when_an_edit_only_mentions_a_handoff_line(self):
         rows = [self.assistant(310_000, self.call('Edit', **self.LEDGER_EDITS[1]))]
-        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310))
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310, 300))
 
     def test_holds_when_an_edit_keeps_an_old_handoff_line(self):
         rows = [self.assistant(310_000, self.call('Edit', **self.LEDGER_EDITS[2]))]
-        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310))
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310, 300))
 
     def test_holds_when_only_the_question_text_mentions_a_handoff(self):
         rows = [self.assistant(310_000, self.wrap_up('Yes', 'No', ask='Ready for the hand-off?'))]
-        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310))
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(310, 300))
 
     def test_holds_again_after_a_compaction(self):
         rows = [self.assistant(310_000, self.wrap_up('Hand off')),
-                {'type': 'user', 'isCompactSummary': True, 'message': {'role': 'user', 'content': 'summary'}},
+                self.COMPACTION,
                 self.assistant(120_000), self.assistant(305_000)]
-        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(305))
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(305, 300))
+
+    def test_fable_names_compaction_from_650k(self):
+        rows = [self.assistant(650_000, model='claude-fable-5-2')]
+        self.assert_holds(self.run_hook(rows), self.COMPACT_REASON.format(650, 650))
+
+    def test_a_switch_to_fable_lifts_the_cap(self):
+        rows = [self.assistant(350_000), self.assistant(350_000, model='claude-fable-5-2')]
+        self.assertEqual(self.run_hook(rows), (0, ''))
+
+    def test_a_switch_from_fable_holds_at_300k(self):
+        rows = [self.assistant(400_000, model='claude-fable-5-2'), self.assistant(400_000)]
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(400, 300))
+
+    def test_an_offer_floor_survives_a_switch(self):
+        rows = [self.assistant(480_000, self.wrap_up('Hand off')), self.assistant(520_000, model='claude-fable-5-2')]
+        self.assertEqual(self.run_hook(rows), (0, ''))
+        rows.append(self.assistant(531_000, model='claude-fable-5-2'))
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(531, 500))
+
+    def test_a_compaction_on_fable_returns_to_its_cap(self):
+        rows = [self.assistant(600_000, self.wrap_up('Hand off'), model='claude-fable-5-2'),
+                self.COMPACTION,
+                self.assistant(450_000, model='claude-fable-5-2')]
+        self.assertEqual(self.run_hook(rows), (0, ''))
+        rows.append(self.assistant(500_001, model='claude-fable-5-2'))
+        self.assert_holds(self.run_hook(rows), self.CAP_REASON.format(500, 500))
+
+    def test_a_row_with_no_string_model_takes_300k(self):
+        missing = self.assistant(350_000)
+        del missing['message']['model']
+        for row in (missing, self.assistant(350_000, model=123)):
+            self.assert_holds(self.run_hook([row]), self.CAP_REASON.format(350, 300))
 
     def test_says_nothing_when_already_continuing(self):
         self.assertEqual(self.run_hook([self.assistant(377_400)], stop_hook_active=True), (0, ''))
@@ -782,7 +987,7 @@ class ContextCapHook(unittest.TestCase):
         usage = {'input_tokens': 1, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0,
                  'output_tokens': 1, 'iterations': [iteration('message', 100_000), iteration('message', 320_000),
                                                     iteration('advisor_message', 900_000)]}
-        self.assert_holds(self.run_hook([self.assistant(0, usage=usage)]), self.CAP_REASON.format(320))
+        self.assert_holds(self.run_hook([self.assistant(0, usage=usage)]), self.CAP_REASON.format(320, 300))
 
     def test_iterations_with_no_own_message_are_no_context(self):
         usage = {'input_tokens': 400_000, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0,
@@ -806,8 +1011,8 @@ class ContextCapHook(unittest.TestCase):
             hook = f.read().splitlines()
         with open(REPORTER) as f:
             reporter = set(f.read().splitlines())
-        for name in ('CONTEXT_CAP', 'OFFER_STEP', 'COMPACT_AT', 'OFFER_LABEL', 'ASK_USER', 'WRAP_UP',
-                     'START_SESSION', 'HANDOFF_MARKER', 'LEDGER_HANDOFF'):
+        for name in ('CONTEXT_CAP', 'FABLE_CAP', 'OFFER_STEP', 'COMPACT_AT', 'FABLE_COMPACT_AT', 'OFFER_LABEL',
+                     'ASK_USER', 'WRAP_UP', 'START_SESSION', 'HANDOFF_MARKER', 'LEDGER_HANDOFF'):
             lines = [line for line in hook if line.startswith(f'{name} =')]
             self.assertEqual(len(lines), 1, name)
             self.assertIn(lines[0], reporter, name)
@@ -819,6 +1024,10 @@ class ContextCapHook(unittest.TestCase):
             self.assertEqual(modules[0].added_handoffs(block), modules[1].added_handoffs(block), block)
         for row in ({}, {'sessionId': 'abc'}, {'sessionId': 'other'}):
             self.assertEqual(modules[0].own_row(row, '/p/abc.jsonl'), modules[1].own_row(row, '/p/abc.jsonl'), row)
+        for model in ('claude-fable-5-2', 'fable', 'claude-opus-5-5', '', '<synthetic>'):
+            self.assertEqual(modules[0].on_model(model, 'fable'), modules[1].on_model(model, 'fable'), model)
+        for model in ('claude-fable-5-2', 'claude-opus-5-5', '', None, 123):
+            self.assertEqual(modules[0].caps(model), modules[1].caps(model), model)
 
     @unittest.skipUnless(os.path.exists(REPORTER), 'the reporter is not installed beside the hooks')
     def test_the_msys_drive_copy_matches_the_reporter(self):

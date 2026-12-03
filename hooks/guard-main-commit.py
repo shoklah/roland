@@ -21,9 +21,14 @@ PROTECTED = {'main', 'master'}
 OPERATORS = set(';&|()\n')
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 SHELL_WORDS = {'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', '{', '}', '!'}
+OPENERS = {'if', 'do', '{'}
+CLOSERS = {'fi', 'done', '}'}
 PREFIX_COMMANDS = {'command', 'builtin', 'exec', 'nohup', 'time', 'sudo'}
 GIT_LOCATION_VARS = {'GIT_DIR', 'GIT_WORK_TREE'}
 GIT_OPTIONS_WITH_VALUE = {'-c', '--namespace', '--config-env', '--super-prefix'}
+# A # comment with the blank, operator or line continuation before it that makes # start a word, a single- or
+# double-quoted string, an escaped character, or the >& or <& of a redirect, read left to right.
+SHELL_TEXT = re.compile(r'''(?:^|[\s;&|()])(?:\\\n)*#[^\n]*|'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[<>]&''', re.S)
 HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
 ASSIGNMENT = re.compile(r'^([A-Za-z_]\w*)=')
 VARIABLE = re.compile(r'\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))')
@@ -48,25 +53,54 @@ def strip_heredoc_bodies(command):
     return '\n'.join(kept)
 
 
+def drop_continuations_and_redirect_ands(match):
+    """The shell drops a backslash-newline outside single quotes before it reads words. The & of an unescaped >& or <&
+    redirect (2>&1) neither ends the command nor sends it to the background; &> keeps its &, as dash reads `cmd &>f`
+    as `cmd &`. A comment is dropped up to its newline, keeping the character before it."""
+    text = match.group()
+    if '#' in text and text[0] not in '\'"' and text != '\\#':
+        return '' if text[0] in '#\\' else text[0]
+    if text[0] == "'":
+        return text
+    if text[0] == '"':
+        return re.sub(r'\\.', drop_continuations_and_redirect_ands, text, flags=re.S)
+    if text[0] in '<>':
+        return text[0]
+    return '' if text == '\\\n' else text
+
+
 def split_commands(command):
-    """Yield one word list per simple command, plus '(' and ')' for subshells."""
+    """Yield one word list per simple command, '(' and ')' for subshells, and the other operator characters between
+    them as one string, such as '&&', '|' or ';\n'."""
+    command = SHELL_TEXT.sub(drop_continuations_and_redirect_ands, command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|()\n')
     lexer.whitespace = ' \t\r'
     lexer.whitespace_split = True
     lexer.commenters = ''
-    words = []
+    words, operator = [], ''
     for token in lexer:
         if token and set(token) <= OPERATORS:
             if words:
                 yield words
                 words = []
-            for char in token:
-                if char in '()':
-                    yield char
+            # Blanks split `&& \n` into two tokens, but the shell reads one operator.
+            for part in re.split(r'([()])', token):
+                if part in ('(', ')'):
+                    if operator:
+                        yield operator
+                        operator = ''
+                    yield part
+                else:
+                    operator += part
         else:
+            if operator:
+                yield operator
+                operator = ''
             words.append(token)
     if words:
         yield words
+    if operator:
+        yield operator
 
 
 def command_name(word):
@@ -138,7 +172,7 @@ def native_drive(path):
     return MSYS_DRIVE.sub(lambda drive: drive.group(1).upper() + (':' if drive.end() < len(path) else ':/'), path)
 
 
-def resolve(base, path, variables):
+def resolve(base, path, variables, physical=False):
     path = expand(path, variables)
     if path is UNKNOWN:
         return UNKNOWN
@@ -159,6 +193,10 @@ def resolve(base, path, variables):
         folder = os.path.normpath(path[:end])
         if not (os.path.isdir(folder) and os.access(folder, os.X_OK)):
             return UNKNOWN
+    # git's -C changes folder physically, so a `..` after a symlink leaves the link's target; on Windows realpath collapses `..` first, as Windows does.
+    if physical:
+        path = os.path.realpath(path)
+        return path if os.path.isdir(path) and os.access(path, os.X_OK) else UNKNOWN
     return os.path.normpath(path)
 
 
@@ -182,7 +220,7 @@ def parse_git(args, folder, variables):
     while i < len(args):
         arg = args[i]
         if arg == '-C' and i + 1 < len(args):
-            folder = resolve(folder, args[i + 1], variables)
+            folder = resolve(folder, args[i + 1], variables, physical=True)
             i += 2
         elif arg in ('--git-dir', '--work-tree'):
             folder = UNKNOWN
@@ -218,16 +256,62 @@ def stop_reason(command, folder, switched=None, variables=None):
     """Returns why this command should stop, or None if it is fine."""
     switched = {} if switched is None else switched
     variables = {} if variables is None else variables
+    return walk(command, folder, switched, variables)[0]
+
+
+def walk(command, folder, switched, variables):
+    """Returns why this command should stop (or None) and the folder it ends in."""
     stack = []
+    # after: the operator before this command means it may not run or may run in a subshell. moved: the last command
+    # changed the folder. depth: the if, do and { } open around this command. listed: the folder and the switched
+    # branches the && / || list holding this command started with, since bash sends a whole list behind a & to the
+    # background. unsure: a checkout after &&, || or a pipe, or inside if, do or { }, which counts only while its &&
+    # chain goes on.
+    after, moved, depth, listed, unsure = False, False, 0, (folder, dict(switched)), False
     for item in split_commands(strip_heredoc_bodies(command)):
         if item == '(':
-            stack.append((folder, dict(switched), dict(variables)))
+            # A branch is repository state, so a checkout in the subshell stays after it. A $( ) sits inside a command,
+            # so the command's after and moved carry over it.
+            stack.append((folder, dict(variables), moved, listed))
             continue
         if item == ')':
             if stack:
-                folder, switched, variables = stack.pop()
+                # In place, since an eval shares this dict with the shell that runs it.
+                folder, saved, moved, listed = stack.pop()
+                variables.clear()
+                variables.update(saved)
+            if unsure:
+                switched[UNKNOWN] = UNKNOWN
+            continue
+        if isinstance(item, str):
+            # A | left once newlines, && and || are gone is a pipe (|, |&): a folder change before one ran in a
+            # subshell. Any other & is a background job (&, zsh's &| and &;), its list's folder changes in a subshell.
+            # After a pipe, && or || the next command may run in a subshell or not at all; after a background & it runs
+            # here. A list ends at a background &, a ; or a newline, but not inside a block, which ends it at its close.
+            # A checkout in a list may not be done yet behind a & or before a pipe, and has failed after a ||.
+            ops = item.replace('\n', '')
+            rest = ops.replace('&&', '').replace('||', '')
+            background = '&' in rest.replace('|&', '')
+            if (moved and '|' in rest) or (background and folder != listed[0]):
+                folder = UNKNOWN
+            if (('|' in ops or background) and switched != listed[1]) or (unsure and ops != '&&'):
+                switched[UNKNOWN] = UNKNOWN
+            if not depth and (background or ';' in ops or not ops):
+                listed = (folder, dict(switched))
+            after = '|' in item or '&&' in item
+            moved = False
             continue
         words, overridden = strip_prefixes(item)
+        # Counted before the assignments-only skip, since an opener on a line of its own is an item with no command. A
+        # shell word after an assignment or a prefix command other than time (`command -v fi`) is an argument, and
+        # `function f {` and `coproc p {` hide their { behind the command's name.
+        for word in item[:len(item) - len(words)]:
+            if word not in SHELL_WORDS and word != 'time' and not word.startswith('-'):
+                break
+            depth += (word in OPENERS) - (word in CLOSERS)
+        if words[:1] in (['function'], ['coproc']) and '{' in words:
+            depth += 1
+        before, before_switched = folder, dict(switched)
         if not words:
             # Only assignments, so they set shell variables. Before a command they would apply to that
             # command alone, after the shell has already expanded its arguments.
@@ -236,7 +320,7 @@ def stop_reason(command, folder, switched=None, variables=None):
         name = command_name(words[0])
         if name in DECLARATIONS:
             record_assignments(words[1:], variables)
-        elif name == 'popd':
+        elif name in ('popd', 'chdir'):
             folder = UNKNOWN
         elif name in ('cd', 'pushd'):
             # A redirect or a comment ends the arguments; quotes are gone by now, so a cut that leaves no path may have
@@ -258,16 +342,21 @@ def stop_reason(command, folder, switched=None, variables=None):
             else:
                 folder = resolve(folder, paths[0], variables) if paths else os.path.expanduser('~')
         elif name == 'eval':
-            reason = stop_reason(' '.join(words[1:]), folder, switched, variables)
+            # eval runs its text in this shell, so its folder stays. Text still holding a $ or a ` once the known
+            # variables are filled in can do anything, so it is walked as written with the folder and branch unknown.
+            text = expand(' '.join(words[1:]), variables)
+            if text is UNKNOWN:
+                text, folder, switched[UNKNOWN] = ' '.join(words[1:]), UNKNOWN, UNKNOWN
+            reason, folder = walk(text, folder, switched, variables)
             if reason:
-                return reason
+                return reason, folder
         elif name in SHELLS:
             for i, word in enumerate(words[1:-1], start=1):
                 if re.match(r'^-[A-Za-z]*c$', word):
-                    # A child shell doesn't see this shell's unexported variables.
-                    reason = stop_reason(words[i + 1], folder, dict(switched), {})
+                    # A child shell doesn't see this shell's unexported variables, and its folder is its own.
+                    reason, _ = walk(words[i + 1], folder, switched, {})
                     if reason:
-                        return reason
+                        return reason, folder
                     break
         elif name == 'git':
             target, subcommand, rest = parse_git(words[1:], folder, variables)
@@ -283,8 +372,17 @@ def stop_reason(command, folder, switched=None, variables=None):
             elif subcommand == 'commit':
                 reason = commit_reason(target, switched)
                 if reason:
-                    return reason
-    return None
+                    return reason, folder
+        if folder != before and (depth or after):
+            folder = UNKNOWN  # The shell may not make this change, or may make it in a subshell.
+        moved = folder != before
+        unsure = unsure or (switched != before_switched and (depth or after))
+    if unsure:
+        switched[UNKNOWN] = UNKNOWN  # An eval's or a child shell's text ends here.
+    if stack:
+        # A ( left open is a syntax error: zsh runs none of the text, bash the lines before the error.
+        raise ValueError('unclosed (')
+    return None, folder
 
 
 def commit_reason(folder, switched):
@@ -315,7 +413,7 @@ def decide(payload):
     folder = native_drive(payload.get('cwd') or os.getcwd())
     try:
         return stop_reason(command, folder)
-    except ValueError:  # Quotes shlex can't balance.
+    except ValueError:  # Quotes shlex can't balance, or a ( left open.
         if MENTIONS_GIT_COMMIT.search(strip_heredoc_bodies(command)):
             return "The guard can't parse this command and it mentions a git commit. Approve it only if that is safe."
         return None

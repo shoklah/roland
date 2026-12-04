@@ -2,7 +2,7 @@
 """Read-only report over Claude Code transcripts and the workflow run log.
 
 Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--agents DIR] [--export-stamp FILE]
-                          [--cache DIR] [--no-cache] [--backfill FILE] [--accounts FILE]
+                          [--cache DIR] [--no-cache] [--backfill FILE] [--accounts FILE] [--replay DIR]
                           [--brief | --health | --schema | --json | --goals | --html [FILE]]
                           [--changed-since CURSOR] [--now ISO]
 
@@ -16,6 +16,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
   --agents    installed agent files, whose model and effort pins --health checks (default ~/.claude/agents)
   --export-stamp  the public template's last export, {"repo", "sha", "date"}, which --brief compares with
               origin/main (default ~/.claude/workflow-export.json)
+  --replay    the replay benchmark's root; a main transcript whose working directory is under it is a replay
+              session (default ~/.claude/workflow-replay)
   --cache     the parse cache and the export state (default ~/.claude/workflow-report-cache); files are written
               atomically and hold personal data
   --no-cache  read and write no cache; the output is the same
@@ -29,10 +31,11 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               this week's sessions with no run record and no row in the last hour, for this week's plan reviews
               with no plan-simplifier since the previous plan review, for this week's typed triggers whose skill
               never loaded, for this week's sessions outside every run with no startup guidelines, and for this
-              week's main transcripts whose turns ended past the context cap with no handoff offer, then one for
-              an unreadable --accounts file (account_labels_unreadable), one for each account with rows since
-              --since and no label (account_unlabeled) and one for each model the transcripts used that PRICES
-              lacks (unpriced_model), or "Health: no problems"; for
+              week's main transcripts whose turns ended past the context cap with no handoff offer (a replay session,
+              one whose working directory is under --replay, gets neither the no-run-record nor the startup check),
+              then one for an unreadable --accounts file (account_labels_unreadable), one for each account with
+              rows since --since and no label (account_unlabeled) and one for each model the transcripts used that
+              PRICES lacks (unpriced_model), or "Health: no problems"; for
               schema 2 runs it also checks the steps against the launched agents, their count lines, the agents'
               pinned model, effort and skills, and the skills the run's path requires, for schema 3 plan runs a
               required offer with no entry, and for schema 4 records each step's agent id against the launched
@@ -65,8 +68,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               inline and delegated sweeps (counts, and sweep_list in time order), its WARN and information lines,
               later fix commits), "sessions" (each main transcript's rows in range outside its run windows, with
               their models, advisor, spend by phase, main calls' context, tool-result characters and sweeps (with
-              sweep_list), and its start, end and project over the whole transcript, and its slash commands, never
-              split by run windows, by name and time, never their
+              sweep_list), and its start, end and project over the whole transcript, whether it is a replay session
+              (replay), and its slash commands, never split by run windows, by name and time, never their
               arguments, and who started it (started_by: the starter's key and started or handoff), its goal (its
               last plain "Goal:" line naming one slug or none, else its brief's, else its newest held record's; null
               for none) and spec (its newest held record's, else the record-named spec it last wrote, else its
@@ -384,7 +387,9 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-11-30', 'Build steps, stops, finding destinations and kit check attempts in the record',
             'claude-workflow#73'),
            ('2026-12-03', 'Context cap at 500K on Fable', 'claude-workflow#80'),
-           ('2026-12-03', 'Goal names are one slug', 'claude-workflow#83'))
+           ('2026-12-03', 'Goal names are one slug', 'claude-workflow#83'),
+           ('2026-12-04', 'Replay benchmark for the final review', 'claude-workflow#86'),
+           ('2026-12-04', 'The dispatch hook reads a handoff chain', 'claude-workflow#87'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -620,6 +625,8 @@ JSON_VERSION = 1
 CACHE_VERSION = 23
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
+# Copied from scripts/replay.py's --root default, since scripts can't import each other: keep them the same.
+REPLAY_ROOT = os.path.expanduser('~/.claude/workflow-replay')  # the replay benchmark's root; main sets it from --replay
 GRIDS = {}  # account key -> (timestamps, minute resets) of its readings whose reset parses; report_data sets it first
 RATES = {}  # rates_of(totals.usage), which report_data sets first thing; empty until then, so every estimate is null
 NO_FABLE = set()  # (account key, week ISO date) of each account week with no Fable limit; report_data sets it with RATES
@@ -1191,6 +1198,11 @@ def usage_reading(text):
 def file_usage(path):
     """usage_rows(path) through the parse cache."""
     return cached(path, 'usage', lambda: usage_rows(path))
+
+
+def is_replay(path):
+    """Whether the main transcript at path is a replay session: its working directory is under REPLAY_ROOT."""
+    return norm_path(file_usage(path)['cwd'] or '').startswith(norm_path(REPLAY_ROOT) + '/')
 
 
 @functools.lru_cache(maxsize=None)
@@ -3181,12 +3193,12 @@ def span_windows(spans):
 def unrecorded_sessions(projects_root, spans, now):
     """(transcript path, problem) for each main transcript that launched a workflow agent this week, up to now,
     outside every run's span, but one whose last row is under UNRECORDED_GRACE old, which may still reach its
-    record."""
+    record, and a replay session."""
     week = week_start(now)
     covered = span_windows(spans)
     out = []
     for path in main_transcripts(projects_root):
-        if (file_usage(path)['last'] or '') > stamp(now - UNRECORDED_GRACE):
+        if (file_usage(path)['last'] or '') > stamp(now - UNRECORDED_GRACE) or is_replay(path):
             continue
         events, launched, _ = transcript_events(path)
         own = covered.get(path, [])
@@ -3248,10 +3260,10 @@ def shared_triggers(events_by_path):
 def session_warnings(projects_root, spans, now):
     """(transcript path, problem) for each typed trigger the main transcripts hold this week, up to now, that no later
     load of its skill meets, on the transcript whose run span holds its row, else on the first transcript holding it,
-    for each main transcript written this week with no run's span, over its chain, and no startup block, and for each
-    main transcript written this week with cap_slips over its own contexts and its events up to now, the threshold
-    read over the whole transcript but only this week's slips kept, a slip's time counting once, on the first
-    transcript by path that holds it."""
+    for each main transcript written this week with no run's span, over its chain, and no startup block but a replay
+    session, and for each main transcript written this week with cap_slips over its own contexts and its events up to
+    now, the threshold read over the whole transcript but only this week's slips kept, a slip's time counting once, on
+    the first transcript by path that holds it."""
     week = week_start(now)
     covered = span_windows(spans)
     read = {path: transcript_events(path) for path in main_transcripts(projects_root)}
@@ -3275,7 +3287,7 @@ def session_warnings(projects_root, spans, now):
         # session has no events; the file's time only screens, as the app rewrites old transcripts' metadata rows.
         touched = not stale(path, week)
         this_week = (file_usage(path)['last'] or '') >= stamp(week)
-        if path not in covered and not startup and touched and this_week:
+        if path not in covered and not startup and touched and this_week and not is_replay(path):
             out.append((path, problem('startup_missing', f'session {name}: startup guidelines missing')))
         if this_week:
             # No shared Transcripts, so a fork keeps its copied prefix and its thresholds; a slip warns once.
@@ -4373,6 +4385,7 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
         starter = starter_map(projects_root).get(path)
         found = sweeps(tr_session.calls, own_events, agent_ids(transcript_events(path)[1], subagent_files([path])))
         sessions.append({'file': path, 'start': whole['first'], 'end': whole['last'], 'project': whole['cwd'],
+                         'replay': is_replay(path),
                          'commands': [{'name': v, 'time': t} for t, k, v in main_events
                                       if k == 'command' and held(path, (t, k, v))],
                          'skills': skill_entries(rest, main_events, None),
@@ -4735,7 +4748,7 @@ def render_html(data):
 
 
 def main():
-    global CACHE_DIR
+    global CACHE_DIR, REPLAY_ROOT
     if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
     if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
     if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
@@ -4750,6 +4763,7 @@ def main():
     ap.add_argument('--agents', default=os.path.expanduser('~/.claude/agents'))
     ap.add_argument('--export-stamp', default=os.path.expanduser('~/.claude/workflow-export.json'))
     ap.add_argument('--cache', default=os.path.expanduser('~/.claude/workflow-report-cache'))
+    ap.add_argument('--replay', default=REPLAY_ROOT)
     ap.add_argument('--no-cache', action='store_true')
     ap.add_argument('--changed-since', metavar='CURSOR')
     mode = ap.add_mutually_exclusive_group()
@@ -4762,6 +4776,7 @@ def main():
                       const=os.path.expanduser('~/.claude/workflow-dashboard.html'))
     args = ap.parse_args()
     CACHE_DIR = None if args.no_cache else args.cache
+    REPLAY_ROOT = os.path.abspath(os.path.expanduser(args.replay))  # as replay.py makes it
     if args.changed_since is not None:
         if not args.json:
             ap.error('--changed-since needs --json')

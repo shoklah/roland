@@ -1030,6 +1030,23 @@ class ContextCapHook(unittest.TestCase):
             self.assertEqual(modules[0].caps(model), modules[1].caps(model), model)
 
     @unittest.skipUnless(os.path.exists(REPORTER), 'the reporter is not installed beside the hooks')
+    def test_the_dispatch_guards_copies_match_the_reporter(self):
+        dispatch = os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py')
+        with open(dispatch, encoding='utf-8') as f:
+            hook = f.read().splitlines()
+        with open(REPORTER, encoding='utf-8') as f:
+            reporter = set(f.read().splitlines())
+        for name in ('START_SESSION', 'HANDOFF_MARKER'):
+            lines = [line for line in hook if line.startswith(f'{name} =')]
+            self.assertEqual(len(lines), 1, name)
+            self.assertIn(lines[0], reporter, name)
+        modules = [load(REPORTER), load(dispatch)]
+        for row in ({}, {'sessionId': 'abc'}, {'sessionId': 'other'}):
+            self.assertEqual(modules[0].own_row(row, '/p/abc.jsonl'), modules[1].own_row(row, '/p/abc.jsonl'), row)
+        for content in ('text', [{'text': 'a'}, {'type': 'image'}, 'b', {'text': 5}], None, 5):
+            self.assertEqual(modules[0].result_texts(content), modules[1].result_texts(content), content)
+
+    @unittest.skipUnless(os.path.exists(REPORTER), 'the reporter is not installed beside the hooks')
     def test_the_msys_drive_copy_matches_the_reporter(self):
         with open(REPORTER, encoding='utf-8') as f:
             reporter = set(f.read().splitlines())

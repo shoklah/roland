@@ -9,12 +9,15 @@ the main session's model. Then two ordering rules, each needing its own unlock p
   launched. A plan review is a plan-reviewer dispatch, or a general-purpose or untyped one whose description says plan
   review; a plan simplify is a plan-simplifier dispatch, or a general-purpose or untyped one with a model whose
   description says plan simplify.
-A dispatch is launched once its tool_result is not an error. The hook says nothing about every other dispatch, so the
-normal permission flow carries on.
+A dispatch is launched once its tool_result is not an error. A session started by a `Handoff <n>:` brief also reads
+its predecessors' transcripts in its own project folder, each up to its handoff call, back along the chain, so an
+unlock before a handoff still counts for either rule. The
+hook says nothing about every other dispatch, so the normal permission flow carries on.
 
 If the hook itself breaks, or a transcript can't be read, the dispatch goes ahead: a bug here must not stop all
 Agent use.
 """
+import glob
 import heapq
 import json
 import os
@@ -25,6 +28,11 @@ WINDOWS = os.name == 'nt'
 # Copied from scripts/workflow-report.py, since hooks can't import it: keep them the same.
 MSYS_DRIVE = re.compile(r'^/([A-Za-z])(?=/|$)')  # a Git Bash path's drive, as /c in /c/Users
 UNNAMED_TYPES = {None, '', 'general-purpose'}
+# Copied from scripts/workflow-report.py: keep them the same.
+HANDOFF_MARKER = re.compile(r'^Handoff \d+:')
+START_SESSION = 'mcp__ccd_session__start_session'
+# Only lines holding both can hold a handoff's start_session call.
+HANDOFF_NEEDLES = (START_SESSION.encode(), b'Handoff ')
 SUBAGENT_FOLDER = '/subagents/'
 # A typed slash command starts the message with these tags; a message that only quotes them further in does not count.
 SIMPLIFY_COMMAND = re.compile(r'\s*(<command-message>.*?</command-message>\s*)?<command-name>/simplify</command-name>', re.S)
@@ -119,8 +127,9 @@ def launched_ids(row, ids):
             if block.get('type') == 'tool_result' and block.get('tool_use_id') in ids and block.get('is_error') is not True]
 
 
-def ordered_events(path, row_events):
-    """Return (timestamp, unlocks, call_id) in file order, from row_events on each line holding one of EVENT_NEEDLES.
+def ordered_events(path, row_events, until=None):
+    """Return (timestamp, unlocks, call_id) in file order, from row_events on each line holding one of EVENT_NEEDLES,
+    stopping at the first row after until when it is given.
 
     A row with no timestamp takes the previous row's, so file order holds when it is merged with another transcript.
     """
@@ -133,6 +142,8 @@ def ordered_events(path, row_events):
                 row = json.loads(line)
                 if isinstance(row.get('timestamp'), str):
                     timestamp = row['timestamp']
+                if until is not None and timestamp > until:  # A predecessor's rows after its handoff stay its own.
+                    break
                 found = row_events(row)
             except (ValueError, AttributeError, TypeError):  # A torn or odd line says nothing either way.
                 continue
@@ -155,14 +166,15 @@ def launched_dispatches(paths, ids):
     return launched
 
 
-def unlocked_since_last_lock(paths, row_events):
+def unlocked_since_last_lock(scans, row_events):
     """True when an unlock comes after the last lock. Raises OSError if a file can't be read.
 
     An event with a call_id counts once that dispatch launched: it has a tool_result that is not an error, so the
     dispatch being judged, which has none yet, and one that was refused or not found don't count. Rows from several
-    transcripts merge by timestamp.
+    transcripts merge by timestamp. scans holds (path, until) pairs, as transcripts_to_scan gives them.
     """
-    per_file = [ordered_events(path, row_events) for path in paths]
+    paths = [path for path, _ in scans]
+    per_file = [ordered_events(path, row_events, until) for path, until in scans]
     ids = {call_id for events in per_file for _, _, call_id in events if call_id is not None}
     launched = launched_dispatches(paths, ids) if ids else set()
     since = False
@@ -172,10 +184,87 @@ def unlocked_since_last_lock(paths, row_events):
     return since
 
 
+# Copied from scripts/workflow-report.py: keep them the same.
+def own_row(row, path):
+    """Whether row is the transcript's own: its sessionId is missing or the file's name, so not a fork's copy."""
+    sid = row.get('sessionId')
+    return sid is None or sid == os.path.basename(path)[:-len('.jsonl')]
+
+
+# Copied from scripts/workflow-report.py: keep them the same.
+def result_texts(content):
+    """A tool result's texts: its content when it is a string, else its blocks' string texts."""
+    if isinstance(content, list):
+        return [c['text'] for c in content if isinstance(c, dict) and isinstance(c.get('text'), str)]
+    return [content] if isinstance(content, str) else []
+
+
+def first_user_row(path):
+    """(texts joined by newlines, timestamp) of the transcript's first own user row holding text, as the reporter's
+    first_user_text reads it; ('', '') when it has none."""
+    with open(path, 'rb') as transcript:
+        for line in transcript:
+            try:
+                row = json.loads(line)
+                msg = row.get('message')
+                texts = (result_texts(msg.get('content')) if row.get('type') == 'user' and isinstance(msg, dict)
+                         and own_row(row, path) else [])
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if texts:
+                return '\n'.join(texts), row.get('timestamp') if isinstance(row.get('timestamp'), str) else ''
+    return '', ''
+
+
+def handoff_calls(folder):
+    """(timestamp, path, prompt) for each own start_session call in the main transcripts in folder whose prompt starts
+    with HANDOFF_MARKER."""
+    calls = []
+    for path in glob.glob(os.path.join(glob.escape(folder), '*.jsonl')):
+        with open(path, 'rb') as transcript:
+            for line in transcript:
+                if not all(needle in line for needle in HANDOFF_NEEDLES):
+                    continue
+                try:
+                    row = json.loads(line)
+                    if row.get('type') != 'assistant' or not own_row(row, path):
+                        continue
+                    timestamp = row.get('timestamp') if isinstance(row.get('timestamp'), str) else ''
+                    calls += [(timestamp, path, block['input']['prompt']) for block in row['message']['content'] or []
+                              if block.get('type') == 'tool_use' and block.get('name') == START_SESSION
+                              and isinstance(block.get('input'), dict) and isinstance(block['input'].get('prompt'), str)
+                              and HANDOFF_MARKER.match(block['input']['prompt'])]
+                except (ValueError, AttributeError, TypeError, KeyError):
+                    continue
+    return calls
+
+
+def handoff_tie(path, calls):
+    """(timestamp, path) of the call that handed off to path: among calls from other transcripts at or before path's
+    first own user row, the latest whose prompt that row holds; None when there is none. Like the reporter's
+    briefed_map, but within one folder, without reading the call's result, and with no fallback to a later call."""
+    brief, first = first_user_row(path)
+    ties = [(timestamp, other) for timestamp, other, prompt in calls
+            if os.path.basename(other) != os.path.basename(path) and not (first and timestamp > first)
+            and prompt in brief]
+    return max(ties) if ties else None
+
+
 def transcripts_to_scan(path):
-    if SUBAGENT_FOLDER in path:  # <session>/subagents/agent-x.jsonl: the session's own record is <session>.jsonl.
-        return [path, path.rsplit(SUBAGENT_FOLDER, 1)[0] + '.jsonl']
-    return [path]
+    """(path, until) pairs: path and, when path is a subagent's, its session's main transcript, each read whole
+    (until None); then that transcript's handoff predecessors, each read up to its handoff call."""
+    # <session>/subagents/agent-x.jsonl: the session's own record is <session>.jsonl.
+    paths = [path, path.rsplit(SUBAGENT_FOLDER, 1)[0] + '.jsonl'] if SUBAGENT_FOLDER in path else [path]
+    scans = [(each, None) for each in paths]
+    if 'Handoff ' not in first_user_row(paths[-1])[0]:  # Most sessions: no folder read at all.
+        return scans
+    calls = handoff_calls(os.path.dirname(paths[-1]))
+    tie = handoff_tie(paths[-1], calls)
+    while tie is not None and tie[1] not in paths:
+        paths.append(tie[1])
+        scans.append((tie[1], tie[0]))
+        tie = handoff_tie(tie[1], calls)
+    return scans
 
 
 # Copied from hooks/guard-main-commit.py: keep them the same.

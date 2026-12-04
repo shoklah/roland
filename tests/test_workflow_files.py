@@ -301,6 +301,21 @@ class AgentFiles(unittest.TestCase):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 
+    def test_section_points_to_the_replay_rules(self):
+        text = read('claude-md/agentic-workflow.md')
+        for must in ('~/.claude/docs/replay.md', 'A replay batch needs the same OK'):
+            self.assertIn(must, text)
+        self.assertLessEqual(len(text.splitlines()), 30)
+
+    def test_replay_rules_hold_the_contract(self):
+        text = read('claude-md/replay.md')
+        for must in ('/usr/bin/python3 -I ~/.claude/scripts/replay.py', 'get_usage', '`probe`', '`prepare`', '`run`',
+                     '`judge`', '`report`', '`later_fix`', '`original.model`', '`url`', '`outside`', '`severe`',
+                     '`by_original`', 'budget', 'only when the owner asks', 'results.jsonl',
+                     'judging included', 'what is left'):
+            with self.subTest(must=must):
+                self.assertIn(must, text)
+
     def test_plan_writer_writes_from_the_spec_alone_and_asks_on_gaps(self):
         _, body = frontmatter(read('agents/plan-writer.md'))
         for must in ('NEEDS_CONTEXT', '~/.claude/docs/kits.md', 'kit.py', 'no other plan', 'never consult the advisor',

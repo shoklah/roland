@@ -2,7 +2,8 @@
 
 Reads transcripts under ~/.claude/projects, or --projects DIR, and never writes to them. Each dispatch is judged by a
 temporary copy of its transcript cut just after that dispatch, so later rows don't change the answer. A subagent's
-session transcript is linked in whole, not cut.
+session transcript and the session's other main transcripts, where the hook finds handoff predecessors, are linked
+in whole, not cut.
 
 Run with: /usr/bin/python3 -I tools/replay_dispatches.py [--projects DIR]
 """
@@ -50,12 +51,18 @@ def hook_decision(tool_input, path):
 
 
 def cut_copy_path(path, folder):
-    """Where in folder to write path's cut copy, laid out so the hook still finds a subagent's session transcript."""
+    """Where in folder to write path's cut copy, laid out as the hook reads it: under the transcript's own name, with
+    its session's other main transcripts linked beside it, so own rows and handoff predecessors still read."""
+    main = path.rsplit(SUBAGENT_FOLDER, 1)[0] + '.jsonl' if SUBAGENT_FOLDER in path else path
+    project = os.path.dirname(main)
+    for name in os.listdir(project):
+        if name.endswith('.jsonl') and name != os.path.basename(main):
+            os.symlink(os.path.join(project, name), os.path.join(folder, name))
     if SUBAGENT_FOLDER not in path:
-        return os.path.join(folder, 'session.jsonl')
+        return os.path.join(folder, os.path.basename(path))
     session, own = path.rsplit(SUBAGENT_FOLDER, 1)
-    os.symlink(session + '.jsonl', os.path.join(folder, 'session.jsonl'))
-    copy = os.path.join(folder, 'session', 'subagents', own)
+    os.symlink(main, os.path.join(folder, os.path.basename(main)))
+    copy = os.path.join(folder, os.path.basename(session), 'subagents', own)
     os.makedirs(os.path.dirname(copy))
     return copy
 

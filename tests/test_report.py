@@ -246,12 +246,13 @@ class Report(unittest.TestCase):
         return repo, change
 
     def report_args(self, *args):
-        # No test reads the real ~/.claude/agents, export stamp, cache, backfill or account labels; a test's own
-        # option comes later and wins.
+        # No test reads the real ~/.claude/agents, export stamp, cache, backfill, account labels or replay root; a
+        # test's own option comes later and wins.
         return [PYTHON, '-I', SCRIPT, '--projects', self.projects, '--log', self.log, '--now', NOW,
                 '--agents', os.path.join(self.root, 'no agents'), '--export-stamp', os.path.join(self.root, 'no stamp'),
                 '--cache', os.path.join(self.root, 'cache'), '--backfill', self.backfill_path,
-                '--accounts', os.path.join(self.root, 'accounts.json'), *args]
+                '--accounts', os.path.join(self.root, 'accounts.json'), '--replay', os.path.join(self.root, 'replay'),
+                *args]
 
     def report_process(self, *args, env=CLEAN_ENV):
         return subprocess.run(self.report_args(*args), capture_output=True, text=True, encoding='utf-8', env=env,
@@ -2193,6 +2194,33 @@ class HealthCheck(Report):
         self.assertEqual(self.run_report('--brief').splitlines()[2],
                          'WARN: session sess-1.jsonl ran workflow agents but wrote no run record (+1 more, run --health)')
 
+    def launcher(self, cwd, sid='sess-1'):
+        """A session in cwd with no startup row and one final-reviewer dispatch, its last row two hours before NOW."""
+        self.day = '2026-11-07'
+        rows = self.agent('fr-' + sid, subagent_type='final-reviewer', description='Final review')
+        self.session([dict(row, cwd=cwd) for row in rows], project='proj', sid=sid)
+
+    def test_a_replay_session_is_not_an_unrecorded_session(self):
+        self.launcher(os.path.join(self.root, 'replay', 'work', 'k-opus-high-1', 'repo'))
+        self.assertEqual(self.health(), ['Health: no problems'])
+
+    def test_a_replay_root_given_with_a_trailing_slash_still_matches(self):
+        self.launcher(os.path.join(self.root, 'replay', 'judge'))
+        self.assertEqual(self.health('--replay', os.path.join(self.root, 'replay') + '/'), ['Health: no problems'])
+
+    def test_the_same_session_outside_the_replay_root_still_warns(self):
+        self.launcher(os.path.join(self.root, 'replayed', 'x'))
+        self.assertEqual(sorted(self.kinds()), ['startup_missing', 'unrecorded_session'])
+
+    def test_a_replay_session_is_marked_and_its_spend_counted(self):
+        self.launcher(os.path.join(self.root, 'replay', 'judge'), sid='sess-1')
+        self.launcher(os.path.join(self.root, 'proj'), sid='sess-2')
+        by = {os.path.basename(s['file']): s for s in self.json()['sessions']}
+        self.assertIs(by['sess-1.jsonl']['replay'], True)
+        self.assertIs(by['sess-2.jsonl']['replay'], False)
+        self.assertEqual(by['sess-1.jsonl']['models'], by['sess-2.jsonl']['models'])
+        self.assertEqual(by['sess-1.jsonl']['models']['claude-opus-5-5']['input'], 10)
+
     def test_a_handed_off_run_reads_its_whole_chain(self):
         self.handed_off([('Handoff 1: continue at task 2', 'Started session "n" (session_id: local_9999, name: n).')])
         data = self.json()
@@ -4010,7 +4038,7 @@ class HealthCheck(Report):
         file = os.path.join(self.projects, 'proj', 'sess-1.jsonl')
         self.assertEqual(data['sessions'], [{
             'file': file, 'start': '2026-11-05T10:00:01.000Z', 'end': '2026-11-05T10:00:02.000Z', 'project': None,
-            'commands': [], 'skills': [], 'typed': [],
+            'replay': False, 'commands': [], 'skills': [], 'typed': [],
             'models': {'claude-haiku-4-5-20251001': {'input': 1000000, 'output': 0, 'cache_read': 0, 'cache_write': 0,
                                                      'cost': 1.0, 'fable_pct': 0.0, 'all_pct': None,
                                                      'pct_by_account': [{'account': None, 'fable_pct': 0.0, 'all_pct': None}]},

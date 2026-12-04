@@ -345,6 +345,101 @@ class OneSimplifyPerFinalReview(HookFixture):
         self.assertEqual(self.decision_in_subagent(FINAL, parent=[at(skill_call('simplify'), '09:00')], own=own), 'deny')
 
 
+class HandoffChain(HookFixture):
+    """A successor started with a `Handoff <n>:` brief reads its predecessors' transcripts too."""
+    BRIEF = 'Handoff 1: continue the run at the final review.'
+    # The app puts a lead before a started session's brief, so the brief never starts its first row.
+    LEAD = 'Background (from the session that started this one):\nwhy.\n\nTask:\n'
+
+    def handoff(self, brief=BRIEF, call_id='toolu_handoff', time='10:05'):
+        return [at(tool_call('mcp__ccd_session__start_session', {'prompt': brief}, call_id=call_id), time),
+                at(tool_result(call_id, 'Started. session_id: local_x'), time)]
+
+    def successor(self, predecessor_rows, brief=BRIEF, own=(), tool_input=FINAL):
+        write_rows(f'{self.projects}/predecessor.jsonl', predecessor_rows)
+        return self.decision(tool_input, transcript=[at(user_text(self.LEAD + brief), '10:10'), *own])
+
+    def test_a_simplify_before_the_handoff_unlocks_the_successor(self):
+        self.assertIsNone(self.successor([at(skill_call('simplify'), '10:00'), *self.handoff()]))
+
+    def test_a_final_review_after_the_predecessors_simplify_still_locks(self):
+        review = [at(row, '10:02') for row in launched_review()]
+        self.assertEqual(self.successor([at(skill_call('simplify'), '10:00'), *review, *self.handoff()]), 'deny')
+
+    def test_the_successors_own_final_review_locks_after_the_predecessors_simplify(self):
+        review = [at(row, '10:20') for row in launched_review()]
+        self.assertEqual(self.successor([at(skill_call('simplify'), '10:00'), *self.handoff()], own=review), 'deny')
+
+    def test_a_session_whose_brief_has_no_marker_reads_only_its_own_transcript(self):
+        brief = 'Continue the run at the final review.'
+        rows = [at(skill_call('simplify'), '10:00'), *self.handoff(brief)]
+        self.assertEqual(self.successor(rows, brief=brief), 'deny')
+
+    def test_a_transcript_whose_handoff_call_names_another_brief_is_no_predecessor(self):
+        rows = [at(skill_call('simplify'), '10:00'), *self.handoff('Handoff 1: some other run.')]
+        self.assertEqual(self.successor(rows), 'deny')
+
+    def test_a_forks_copied_handoff_call_ties_no_successor(self):
+        rows = [at(skill_call('simplify'), '10:00'), *(dict(row, sessionId='original') for row in self.handoff())]
+        self.assertEqual(self.successor(rows), 'deny')
+
+    def test_the_chain_is_walked_back_through_several_handoffs(self):
+        write_rows(f'{self.projects}/first.jsonl',
+                   [at(skill_call('simplify'), '09:00'), *self.handoff('Handoff 1: the plan.', 'toolu_h1', '09:05')])
+        self.assertIsNone(self.successor([at(user_text(self.LEAD + 'Handoff 1: the plan.'), '09:10'),
+                                          *self.handoff('Handoff 2: the final review.')],
+                                         brief='Handoff 2: the final review.'))
+
+    def test_a_plan_simplify_before_the_handoff_unlocks_the_successors_plan_review(self):
+        simplify = [at(row, '10:00') for row in launched_review('toolu_ps', PLAN_SIMPLIFY)]
+        self.assertIsNone(self.successor([*simplify, *self.handoff()], tool_input=PLAN_REVIEW))
+        self.assertEqual(self.successor(self.handoff(), tool_input=PLAN_REVIEW), 'deny')
+
+    def test_a_subagent_of_a_successor_reads_the_chain(self):
+        write_rows(f'{self.projects}/predecessor.jsonl', [at(skill_call('simplify'), '10:00'), *self.handoff()])
+        self.assertIsNone(self.decision_in_subagent(FINAL, parent=[at(user_text(self.LEAD + self.BRIEF), '10:10')]))
+
+    def test_a_linked_sessions_lead_or_a_bare_brief_also_ties(self):
+        rows = [at(skill_call('simplify'), '10:00'), *self.handoff()]
+        write_rows(f'{self.projects}/predecessor.jsonl', rows)
+        reminder = '<system-reminder>\nLinked sessions now: top = local_1 (idle).\n</system-reminder>\n'
+        for first in (reminder + self.BRIEF, self.BRIEF):
+            self.assertIsNone(self.decision(FINAL, transcript=[at(user_text(first), '10:10')]), first)
+
+    def test_a_simplify_after_the_handoff_call_stays_the_predecessors(self):
+        self.assertEqual(self.successor([*self.handoff(), at(skill_call('simplify'), '10:07')]), 'deny')
+
+    def test_a_final_review_after_the_handoff_call_does_not_lock_the_successor(self):
+        review = [at(row, '10:15') for row in launched_review()]
+        self.assertIsNone(self.successor([at(skill_call('simplify'), '10:00'), *self.handoff(), *review]))
+
+    def test_a_call_after_the_successors_first_row_ties_nothing(self):
+        rows = [at(skill_call('simplify'), '10:00'), *self.handoff(time='10:30')]
+        self.assertEqual(self.successor(rows), 'deny')
+
+    def test_a_prompt_that_only_quotes_the_marker_ties_nothing(self):
+        brief = 'Look at this line: Handoff 1: continue.'
+        self.assertEqual(self.successor([at(skill_call('simplify'), '10:00'), *self.handoff(brief)], brief=brief),
+                         'deny')
+
+    def test_the_latest_call_before_the_successor_wins(self):
+        write_rows(f'{self.projects}/earlier.jsonl',
+                   [at(skill_call('simplify'), '09:00'), *self.handoff(time='09:05')])
+        self.assertEqual(self.successor(self.handoff()), 'deny')
+
+    def test_a_forks_copied_first_row_is_not_the_successors_brief(self):
+        write_rows(f'{self.projects}/predecessor.jsonl', [at(skill_call('simplify'), '10:00'), *self.handoff()])
+        copied = dict(at(user_text(self.LEAD + self.BRIEF), '10:10'), sessionId='original')
+        self.assertEqual(self.decision(FINAL, transcript=[copied, at(user_text('a fresh question'), '10:11')]), 'deny')
+
+    def test_a_cycle_of_ties_ends(self):
+        # The predecessor's own first row is tied back to a call in the successor's transcript.
+        write_rows(f'{self.projects}/predecessor.jsonl', [at(user_text(self.LEAD + 'Handoff 9: back.'), '10:00'),
+                                                          at(skill_call('simplify'), '10:01'), *self.handoff()])
+        self.assertIsNone(self.decision(FINAL, transcript=[*self.handoff('Handoff 9: back.', 'toolu_back', '09:00'),
+                                                           at(user_text(self.LEAD + self.BRIEF), '10:10')]))
+
+
 class NoPairSecondHalf(HookFixture):
     """The pair measure is over: a final-reviewer passing Fable is refused like any second final review."""
 
@@ -545,6 +640,22 @@ class ReplayTool(TempFolder):
         self.assertRegex(p.stdout, r'(?m)^Dispatches: 2, denied 1, silent 1$')
         self.assertRegex(p.stdout, r'(?m)^final-reviewer +0 +1$')
         self.assertRegex(p.stdout, r'(?m)^general-purpose +1 +0$')
+
+    def test_a_handoff_successor_is_judged_with_its_predecessor(self):
+        brief = 'Handoff 1: run the final review.'
+        write_rows(f'{self.projects}/p/a.jsonl', [
+            at(skill_call('simplify'), '10:00'),
+            at(tool_call('mcp__ccd_session__start_session', {'prompt': brief}, call_id='toolu_h'), '10:05'),
+        ])
+        write_rows(f'{self.projects}/p/b.jsonl', [
+            at(user_text('Task (from the session that started this one):\n' + brief), '10:10'),
+            at(self.dispatch('toolu_f', subagent_type='final-reviewer', description='final review'), '10:20'),
+        ])
+
+        p = self.replay()
+
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertRegex(p.stdout, r'(?m)^Dispatches: 1, denied 0, silent 1$')
 
     def test_lists_at_most_20_denied_descriptions(self):
         write_rows(f'{self.projects}/p/s.jsonl', [

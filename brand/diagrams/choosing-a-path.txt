@@ -1,0 +1,16 @@
+diagram choosing-a-path TD
+grid 300 110
+start T "New task" @1,0
+gate R "Touches a risk area?" @1,1
+gate K "What kind of change?" @1,2.2
+step D "Direct" "edit + checks" @0,3.4
+step S "Small" "TDD → simplify → checks" "→ one fresh final-reviewer" @1,3.4
+step F "Full path" "the pipeline below" @2,3.4
+edge T R
+edge R K "no"
+edge R F "yes" route=rr
+edge K D "typo, docs,\ncomment" route=lt
+edge K S "clear request,\nabout 1 to 3 files"
+edge K F "anything else" route=rt
+edge D S "grows past\nits path" dashed
+edge S F "grows past\nits path" dashed

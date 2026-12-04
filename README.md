@@ -1,4 +1,4 @@
-# roland
+<h1><img src="brand/header.svg" alt="roland" width="880"></h1>
 
 An agentic workflow for Claude Code. It sets how a task is routed, which model does each role, how work is reviewed and when a run stops for the owner, meaning you. This repo holds the parts that enforce it: hooks, custom agents, a `CLAUDE.md` section and three scripts. It also has an installer that puts them into `~/.claude`.
 
@@ -19,51 +19,15 @@ It's a template. Read it, change the models, thresholds and wording to fit your 
 
 ### Choosing a path
 
-```mermaid
-flowchart TD
-    T([New task]) --> U["Read get_usage:<br/>Fable stage and all-model %"]
-    U --> R{"Touches a risk area?<br/>auth, payments, migrations or deletions,<br/>production infra, concurrency,<br/>a change that renames, removes or changes<br/>the meaning of something exported<br/>(an additive key or field is not a risk area)"}
-    R -- yes --> F[Full path]
-    R -- no --> K{What kind of change?}
-    K -- "typo, docs, comment" --> D["Direct:<br/>the edit + automated checks"]
-    K -- "clear request, about 1 to 3 files" --> S["Small:<br/>TDD in the session → simplify →<br/>automated checks → one fresh final-reviewer"]
-    K -- "anything else" --> F
-    S -. "grows past its path" .-> F
-    D -. "grows past its path" .-> S
-```
+<img src="brand/diagrams/choosing-a-path.svg" alt="A new task that touches a risk area takes the Full path; otherwise a typo, docs or comment change takes Direct, a clear request of about 1 to 3 files takes Small and anything else takes Full, and a task that grows past its path steps up from Direct to Small or from Small to Full.">
+
+At the start of every task Claude reads `get_usage` for the Fable stage and the all-model %. A risk area is auth and permissions, payments, data migrations or deletions, production infrastructure, concurrency, or a change that renames, removes or changes the meaning of something exported; an additive key or field is not one. Direct is the edit plus the automated checks; Small is TDD in the session, then `simplify`, the automated checks and one fresh `final-reviewer`.
 
 The first message of every task names the path and why, the Fable stage, and the recommended model, and states `Goal: <name>` on its own line: a goal `workflow-report.py --goals` lists when the request continues one, else a new one-slug name (such as `ui-slice`), or `Goal: none`. If a task grows past its path, Claude stops, says so, and steps up. A session holds one change at most: a new change, a new design or spec, starts in a fresh session through `start_session`, and every `start_session` brief, a handoff's included, carries a `Goal:` line, the same goal when the task serves that goal's outcome.
 
 ### The Full path
 
-```mermaid
-flowchart TD
-    A["1 · Design and plan<br/>main session · brainstorming, writing-plans"] --> G1{{"Owner approves the design"}}
-    G1 --> PS["1b · Plan simplify<br/>fresh plan-simplifier: spec + plan + repo, one pass<br/>planning session applies its findings"]
-    PS --> B["2 · Plan review<br/>fresh plan-reviewer: spec + plan + repo, no brainstorm<br/>one pass"]
-    B --> G2{{"Owner approves the plan"}}
-    G2 --> C["3 · New implementation session<br/>Opus 5.5 medium · subagent-driven-development<br/>starts from the plan's path only"]
-
-    subgraph TASK ["For each task"]
-        direction TB
-        I["4 · Implementer<br/>implementer, or implementer-copy<br/>when the plan holds the function bodies"] --> CH["5 · Automated checks, run by the session<br/>tests · type checks · build · failing-test check"]
-        CH -- "fail: 3 attempts,<br/>then 1 fresh attempt a tier up" --> I
-        CH -- pass --> TR["6 · Task review<br/>fresh task-reviewer"]
-        TR -- "Critical or Important" --> FX["7 · Fix rounds<br/>max 3"]
-        FX --> TR
-    end
-
-    C --> I
-    TR -- clean --> N{More tasks?}
-    N -- yes --> I
-    N -- no --> SI["8 · simplify over the whole branch<br/>session applies the fixes, then reruns the checks"]
-    SI --> FR["9 · Final review<br/>fresh final-reviewer, sees the ledger and rulings<br/>then one fix wave + one fix-checker re-check"]
-    FR --> FIN{{"10 · Owner chooses merge, PR or keep<br/>and sees every ruling"}}
-
-    CH -. "still failing" .-> STOP(["Stop and ask the owner"])
-    FX -. "real Critical or Important<br/>still open after round 3" .-> STOP
-    FR -. "real Critical or Important<br/>still open after the fix wave" .-> STOP
-```
+<img src="brand/diagrams/the-full-path.svg" alt="Design and plan, the owner approving the design, plan simplify, plan review and the owner approving the plan lead to a new implementation session; for each task an implementer, the automated checks, a task review and at most 3 fix rounds run, then simplify over the whole branch and a final review lead to the owner choosing merge, PR or keep, and the run stops to ask the owner when checks keep failing or a real Critical or Important finding stays open.">
 
 The dispatch hook refuses a final review until `simplify` has run since the previous launched final review, so step 8 can't be skipped. A `general-purpose` final review is matched by its description.
 
@@ -71,18 +35,7 @@ A plan can mark consecutive tasks `**Wave:** A`, at most 3 to a wave, when they 
 
 ### Fix rounds
 
-```mermaid
-flowchart LR
-    F([Finding]) --> M{Severity}
-    M -- Minor --> L[Ledger only,<br/>never enters the loop]
-    M -- "Critical or Important" --> R1["Rounds 1 and 2<br/>original implementer fixes,<br/>fix-checker re-checks only those findings"]
-    R1 -- "comes back unchanged" --> R3
-    R1 -- "still open" --> R3["Round 3<br/>fresh implementer one tier up"]
-    R1 -- fixed --> OK([Done])
-    R3 -- fixed --> OK
-    R3 -- "still open, real defect" --> S([Stop and ask the owner])
-    R3 -- "still open, reviewer may be wrong" --> W["Written ruling<br/>run continues,<br/>final review sees both sides"]
-```
+<img src="brand/diagrams/a-finding.svg" alt="A Minor finding goes to the ledger only; a Critical or Important one goes to fix rounds 1 and 2, then, still open or back unchanged, to round 3 with a fresh implementer one tier up, and ends done when fixed, as a stop to ask the owner when it is a real defect, or as a written ruling when the reviewer may be wrong.">
 
 Tiers go `implementer-copy` → `implementer` → `implementer-escalated`. In Fable stages 2, 3 and Out an Opus implementer stays on a fresh `implementer`. Loops run only on mechanical signals, such as failing tests, and always under a cap: a reviewer can always find something.
 
@@ -164,20 +117,7 @@ The all-model limit is watched too, on the same pace: at a projected all-model %
 
 ## How it's enforced
 
-```mermaid
-flowchart LR
-    subgraph CFG ["Configuration: checked by the harness"]
-        AG["Eleven custom agents<br/>model, effort, tools, omitClaudeMd,<br/>preloaded skills"]
-        DH["Dispatch hook<br/>refuses model-less general-purpose,<br/>refuses final-reviewer before simplify,<br/>refuses plan-reviewer before plan-simplifier"]
-        SH["Startup hook<br/>loads using-superpowers,<br/>karpathy-guidelines and the kit list"]
-        CH["Context cap hook<br/>holds a turn ending past 300K<br/>(500K on Fable)<br/>with no handoff offer"]
-    end
-    subgraph INS ["Instructions: followed, not checked"]
-        MD["CLAUDE.md section<br/>paths, stages, caps,<br/>stop rule, run record"]
-    end
-    CFG --> W([Every session and subagent])
-    INS --> W
-```
+<img src="brand/diagrams/what-is-checked.svg" alt="The configuration the harness checks (eleven custom agents, the dispatch hook, the startup hook and the context cap hook) and the instructions followed but not checked (the CLAUDE.md section) both shape every session and subagent.">
 
 | Piece | File | What it does |
 |---|---|---|
@@ -239,15 +179,19 @@ A skill or command the owner triggers is offered at a fixed moment, or never. Th
 
 ```
 agents/          eleven custom agents
+brand/           the mark, the README header, the diagrams' sources and renders, and the glyph outlines they're drawn with
 claude-md/       the CLAUDE.md section; kits.md: the kit rules, read on demand; plan-pairs.md: the plan pairs rules, read on demand; replay.md: the replay benchmark's rules, read on demand
 hooks/           dispatch hook, startup hook, commit guard, context cap hook
 scripts/         failing-test check, workflow report, wave.py, kit.py, replay.py
 skills/          session-cleanup: the /session-cleanup command;
                  workflow-dashboard: the /workflow-dashboard command
-tools/           replay_dispatches.py: replays past dispatches through the dispatch hook
+tools/           replay_dispatches.py: replays past dispatches through the dispatch hook;
+                 render_diagrams.py: draws brand/ from its sources;
+                 extract_glyphs.py: rebuilds the glyph outlines, by hand
 tests/           unittest suites, run as subprocesses against temp folders;
                  kits/: a stand-in kit for kit.py's tests
 install.py       the installer
+DESIGN.md        roland's colours, type and shapes
 ```
 
 ## Requirements
@@ -342,6 +286,8 @@ for t in tests/test_*.py; do /usr/bin/python3 -I "$t" || break; done
 ```
 
 The tests run the real scripts as subprocesses against temp folders whose paths contain spaces. They may read the real `~/.claude` but never write to it. One test runs the startup hook against your real `~/.claude` to check its output stays under Claude Code's 10,000-character cap. It fails if `using-superpowers` or `karpathy-guidelines` isn't installed where the hook looks, and it's skipped on CI. GitHub Actions runs the same loop on macOS on every push and pull request, and every test file on `windows-latest` under Git Bash, with `python -I` from `setup-python`, failing at the end if any did.
+
+`tests/test_diagrams.py` fails when a committed SVG differs from a fresh render; after changing a source, run `/usr/bin/python3 -I tools/render_diagrams.py`.
 
 ## Not yet confirmed live
 

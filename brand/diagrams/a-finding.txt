@@ -1,0 +1,18 @@
+diagram a-finding TD
+grid 280 110
+start F "Finding" @1,0
+gate M "Severity" @1,1
+step L "Ledger only" "never enters the loop" @2,2.2
+step R1 "Rounds 1 and 2" "original implementer fixes," "fix-checker re-checks those findings" @1,2.2
+step R3 "Round 3" "fresh implementer one tier up" @1,3.6
+land OK "Done" @0,5
+stop S "Stop and ask" "the owner" @1,5
+step W "Written ruling" "run continues, final" "review sees both sides" @2,5
+edge F M
+edge M L "Minor" route=rt
+edge M R1 "Critical or Important"
+edge R1 R3 "still open, or\ncomes back unchanged"
+edge R1 OK "fixed" route=lt
+edge R3 OK "fixed" route=lr
+edge R3 S "still open,\nreal defect"
+edge R3 W "still open, reviewer\nmay be wrong" route=rt

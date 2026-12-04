@@ -1,0 +1,12 @@
+diagram what-is-checked TD
+grid 10 10
+step AG "Eleven custom agents" "model, effort, tools, omitClaudeMd," "preloaded skills" @0,0
+step DH "Dispatch hook" "refuses model-less general-purpose," "refuses final-reviewer before simplify," "refuses plan-reviewer before plan-simplifier" @0,9.7
+step SH "Startup hook" "loads using-superpowers," "karpathy-guidelines and the kit list" @0,19.4
+step CH "Context cap hook" "holds a turn ending past 300K" "(500K on Fable)" "with no handoff offer" @0,29.1
+step MD "CLAUDE.md section" "paths, stages, caps," "stop rule, run record" @35.25,0
+step W "Every session and subagent" @18.7,43
+group CFG "Configuration: checked by the harness" AG DH SH CH
+group INS "Instructions: followed, not checked" MD
+edge CFG W route=bl
+edge INS W route=br

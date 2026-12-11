@@ -38,7 +38,7 @@ SUBAGENT_FOLDER = '/subagents/'
 SIMPLIFY_COMMAND = re.compile(r'\s*(<command-message>.*?</command-message>\s*)?<command-name>/simplify</command-name>', re.S)
 UNNAMED_REASON = ("This dispatch has no model and no named agent, so it would silently run on the main session's "
                   'model. Use a named agent (implementer, implementer-copy, implementer-escalated, plan-reviewer, '
-                  'plan-simplifier, task-reviewer, fix-checker, final-reviewer) or pass a model.')
+                  'plan-simplifier, simplifier, task-reviewer, fix-checker, final-reviewer) or pass a model.')
 SIMPLIFY_REASON = ("No simplify since the last final review in this session's transcript. Run the simplify skill, "
                    'then dispatch the final review again.')
 PLAN_SIMPLIFY_REASON = ("No plan-simplifier since the last plan review in this session's transcript. Dispatch "

@@ -48,6 +48,7 @@ ROLES = {
     'implementer-escalated': ('fable', 'high', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
     'plan-reviewer': ('fable', 'high', REVIEWER_TOOLS, [GUIDELINES]),
     'plan-simplifier': ('opus', 'high', SIMPLIFIER_TOOLS, [GUIDELINES]),
+    'simplifier': ('opus', 'high', SIMPLIFIER_TOOLS, None),
     'task-reviewer': ('opus', 'high', REVIEWER_TOOLS, [GUIDELINES]),
     'fix-checker': ('sonnet', 'medium', CHECKER_TOOLS, None),
     'final-reviewer': ('fable', 'high', REVIEWER_TOOLS, [GUIDELINES]),
@@ -106,6 +107,12 @@ class AgentFiles(unittest.TestCase):
         reporter = load(REPORTER)
         readers = {name for name in ROLES if READ_FIRST in frontmatter(read(os.path.join('agents', name + '.md')))[1]}
         self.assertEqual(reporter.RULES_READERS, readers)
+
+    def test_never_consult_matches_the_reporter(self):
+        reporter = load(REPORTER)
+        barred = {name for name in ROLES
+                  if 'never consult the advisor' in frontmatter(read(os.path.join('agents', name + '.md')))[1]}
+        self.assertEqual(set(reporter.NEVER_CONSULT), barred)
 
     def test_checked_agents_end_with_their_count_line(self):
         lines = {'fix-checker': '`Verdicts: fixed=N not_proportionate=N open=N`',
@@ -236,10 +243,26 @@ class AgentFiles(unittest.TestCase):
                 _, body = frontmatter(read(os.path.join('agents', name + '.md')))
                 self.assertIn('by the id the dispatch gives it', body)
 
+    def test_kit_reviewer_reads_each_checklist_the_dispatch_names(self):
+        text = read(os.path.join('agents', 'kit-reviewer.md'))
+        for must in ('each checklist the dispatch names', "`<kit>: <the checklist line's name>`",
+                     'Read every checklist file in full first', 'Start no server', 'for that kit only',
+                     'Judge only'):
+            with self.subTest(must=must):
+                self.assertIn(must, text)
+        self.assertNotIn("one kit's checklist", text)
+
     def test_plan_simplifier_checks_the_four_angles_without_cutting_requirements(self):
         _, body = frontmatter(read('agents/plan-simplifier.md'))
         for must in ('reuse', '## Code conventions', 'traces to', 'altitude', 'test proportion', 'risk area',
                      'spec requires', 'question for the owner', 'one pass', 'never consult the advisor'):
+            with self.subTest(must=must):
+                self.assertIn(must, body)
+
+    def test_simplifier_states_the_five_rules(self):
+        _, body = frontmatter(read('agents/simplifier.md'))
+        for must in ('Simplest first', 'Reuse before writing', 'Match the codebase', 'No pattern yet',
+                     'Decisions live in the project', '## Code conventions', "Don't change files", 'never consult the advisor'):
             with self.subTest(must=must):
                 self.assertIn(must, body)
 
@@ -271,7 +294,8 @@ class AgentFiles(unittest.TestCase):
     def test_section_points_to_the_kits_rules(self):
         text = read('claude-md/agentic-workflow.md')
         for must in ('**Kits:**', '## Kits', '**Kit:**', '~/.claude/docs/kits.md',
-                     'session-start hook', 'kit.py list', 'neither names nor declines', 'the list names a refused kit'):
+                     'session-start hook', 'kit.py list', 'neither names nor declines', 'the list names a refused kit',
+                     '`- pages`'):
             self.assertIn(must, text)
         self.assertLessEqual(len(text.splitlines()), 30)
 
@@ -282,8 +306,18 @@ class AgentFiles(unittest.TestCase):
                      'kits', 'kit_checks', 'kit_review', 'fix_check', 'workflow-archive', 'offer no pull request',
                      'kit.py list', '**Suggest:**', '`Use it`', '`Not now`', '`Never here`', '- <name>: declined',
                      'Kit offer: <name> | <answer>', '"skill": "kit:<name>"', 'makes no offer', 'names no kit',
-                     'the list names a refused kit'):
-            self.assertIn(must, text)
+                     'the list names a refused kit',
+                     '**Kinds:**', 'design kit', 'no task carries its name', '- pages', 'is not a kit',
+                     'never looked up', 'no kit may take that name',
+                     'under `pages` first, then under the kit\'s own line', 'which one stands',
+                     '**Kit:** <name> exempt: <reason>', 'one `**Kit:**` line per kit', 'task-<N>/<kit>',
+                     'branch/<kit>', 'Kit: <kit> task <N> base also fails', 'Kit: <kit> task <N> not verified',
+                     '<kit>: <line\'s name>', 'one `kit-reviewer` dispatch per task', '**Already served:**',
+                     'no `{port}`', 'starts and stops nothing', 'before it dispatches the implementer',
+                     'never marked into a wave', '`stages`', 'carries `kits`', 'the plan record on the Full path',
+                     'there is no dispatch', 'one server',):
+            with self.subTest(must=must):
+                self.assertIn(must, text)
 
     def test_section_points_to_the_plan_pairs_rules(self):
         text = read('claude-md/agentic-workflow.md')
@@ -319,13 +353,15 @@ class AgentFiles(unittest.TestCase):
     def test_plan_writer_writes_from_the_spec_alone_and_asks_on_gaps(self):
         _, body = frontmatter(read('agents/plan-writer.md'))
         for must in ('NEEDS_CONTEXT', '~/.claude/docs/kits.md', 'kit.py', 'no other plan', 'never consult the advisor',
-                     'not the brainstorm', 'plan-pairs.md', 'but your output path, and nothing under'):
+                     'not the brainstorm', 'plan-pairs.md', 'but your output path, and nothing under',
+                     'one line per kit', '- pages', 'design kit'):
             with self.subTest(must=must):
                 self.assertIn(must, body)
 
     def test_plan_reviewer_checks_kit_tasks_both_ways(self):
         _, body = frontmatter(read('agents/plan-reviewer.md'))
-        for must in ('## Kits', 'kit.py show', 'applies_when', '**Kit:** exempt:', 'unmarked', 'declined'):
+        for must in ('## Kits', 'kit.py show', 'applies_when', '**Kit:** exempt:', 'unmarked', 'declined', '- pages',
+                     'never looked up', '**Kit:** <name> exempt:', 'design kit', 'no `serve`', 'one per kit'):
             self.assertIn(must, body)
 
     def test_section_holds_the_rules_and_monitoring_contract(self):
@@ -333,7 +369,8 @@ class AgentFiles(unittest.TestCase):
         for must in ('Simplest first', 'Reuse before writing', 'Match the codebase', 'No pattern yet',
                      '## Code conventions', 'fixed, not proportionate', 'not found', 'restart',
                      'simplify.ran', 'fix_growth', 'WARN', 'workflow-report.py --health', 'plan-simplifier',
-                     'at least Important'):
+                     'at least Important', "`simplify`'s four agents: `simplifier`",
+                     "(`code-review`) passes `model: opus` and `effort: high`"):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 

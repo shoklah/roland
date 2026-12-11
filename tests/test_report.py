@@ -749,7 +749,7 @@ class Report(unittest.TestCase):
     def test_schema_4_steps_carry_the_agent_id(self):
         out = self.run_report('--schema')
         schema = json.loads(out)
-        self.assertEqual(schema['schema'], 'int, record format: 10; a record without it is 1')
+        self.assertEqual(schema['schema'], 'int, record format: 11; a record without it is 1')
         self.assertIn('"agent_id"', schema['steps'])
         self.assertIn('every kind but simplify', schema['steps'])
 
@@ -2434,13 +2434,14 @@ class HealthCheck(Report):
 
     def pins(self, skills=False, final='opus', plan=False):
         """A fixture agents folder: final-reviewer pinned final/high, fix-checker sonnet/medium and implementer
-        opus/medium, and plan-reviewer fable/high and plan-writer fable with no effort, as agents/plan-writer.md pins it,
-        when plan is true, listing their skills only when skills is true."""
+        opus/medium, simplifier opus/high, and plan-reviewer fable/high and plan-writer fable with no effort, as
+        agents/plan-writer.md pins it, when plan is true, listing their skills only when skills is true."""
         folder = os.path.join(self.root, 'agents')
         os.makedirs(folder, exist_ok=True)
         agents = (('final-reviewer', final, 'high', ['andrej-karpathy-skills:karpathy-guidelines']),
                   ('fix-checker', 'sonnet', 'medium', []),
-                  ('implementer', 'opus', 'medium', []))
+                  ('implementer', 'opus', 'medium', []),
+                  ('simplifier', 'opus', 'high', []))
         planners = (('plan-reviewer', 'fable', 'high', []), ('plan-writer', 'fable', None, []))
         for name, model, effort, listed in agents + (planners if plan else ()):
             lines = ['---', f'name: {name}', 'description: d', f'model: {model}']
@@ -3151,6 +3152,8 @@ class HealthCheck(Report):
             ('on the install day', 'implementer', LEAN_START_FROM, 90000, False, []),
             ('unpinned', 'general-purpose', after, 90000, False, []),
             ('no usage', 'final-reviewer', after, None, True, []),
+            ('simplifier unread', 'simplifier', after, 20000, False, ['project_rules_unread']),
+            ('simplifier heavy', 'simplifier', after, 40001, True, ['agent_start_heavy']),
         )
         for case, agent, day, start, reads, expected in cases:
             with self.subTest(case=case):
@@ -3504,9 +3507,9 @@ class HealthCheck(Report):
         self.records([run_record(schema=6, categories=2, steps=[self.KIT_STEP], kits=self.KITS,
                                  kit_checks=self.KIT_CHECKS)])
         run = self.json()['runs'][0]
-        self.assertEqual((run['kits'], run['kit_checks']), (self.KITS, self.KIT_CHECKS))
+        self.assertEqual((run['kits'], run['kit_checks']), ([dict(self.KITS[0], stages=None)], self.KIT_CHECKS))
         step = run['steps'][0]
-        self.assertEqual((step['step'], step['kit']), ('kit_review', 'standin'))
+        self.assertEqual((step['step'], step['kit'], step['kits']), ('kit_review', 'standin', ['standin']))
         self.assertEqual((step['findings'][0]['label'], step['findings'][0]['category']),
                          ('one value per cell', 'kit'))
 
@@ -3592,6 +3595,18 @@ class HealthCheck(Report):
         self.schema2_run([SIMPLIFY_STEP], dispatched)
         self.assertEqual(phase_inputs(self.json()['runs'][0])['plan_writing'], 30000)
 
+    def test_a_simplifiers_spend_is_the_simplify_phase(self):
+        # Rows in time order: a dispatch launched before the simplify call would count under the earlier phase.
+        rows = [self.startup(), self.loaded('writing-plans'), self.simplify()]
+        rows += self.reviewed('sa', CLEAN, u=usage(None, 30000, 0), subagent_type='simplifier',
+                              description='Simplify: reuse angle')
+        rows.append(self.record_write('c0ffee01', started='2026-11-05T10:00:00Z'))
+        self.session(rows, project='proj')
+        self.records([run_record(head='c0ffee01', started='2026-11-05T10:00:00Z', steps=[SIMPLIFY_STEP])])
+        phases = phase_inputs(self.json()['runs'][0])
+        self.assertEqual(list(phases), ['simplify'])
+        self.assertGreaterEqual(phases['simplify'], 30000)
+
     def kit_kinds(self):
         return [k for k in self.kinds() if k.startswith('kit_')]
 
@@ -3599,6 +3614,77 @@ class HealthCheck(Report):
         self.kit_run()
         self.assertEqual(self.health(), ['Health: no problems'])
         self.assertEqual(self.kinds(), [])
+
+    def test_only_a_listed_stage_is_warned(self):
+        design = dict(self.KITS[0], stages=['design'], tasks=[], files=[])
+        none = dict(kit_checks=[], steps=[])
+        cases = ((dict(self.KITS[0], stages=['design', 'review']), dict(kit_checks=[]), []),
+                 (dict(self.KITS[0], stages=['design', 'checks']), dict(steps=[]), []),
+                 (dict(self.KITS[0], stages=['design', 'review']), dict(steps=[]), ['kit_review_missing']),
+                 (dict(self.KITS[0], stages=['checks']), none, ['kit_check_missing']),
+                 (design, none, []),
+                 ({k: v for k, v in design.items() if k != 'stages'}, none,
+                  ['kit_review_missing', 'kit_check_missing']))
+        for entry, over, kinds in cases:
+            with self.subTest(entry=entry, over=over):
+                self.tearDown()
+                self.setUp()
+                self.kit_run(schema=11, kits=[entry], **over)
+                self.assertEqual(self.kit_kinds(), kinds)
+
+    def test_one_kit_review_step_covers_each_kit_it_names(self):
+        kits = self.KITS + [{'name': 'other', 'version': '1.0.0', 'tasks': [3], 'files': []}]
+        checks = self.KIT_CHECKS + [{'kit': 'other', 'task': 3, 'result': 'passed'}]
+        step = {k: v for k, v in self.KIT_STEP.items() if k != 'kit'}
+        self.kit_run(schema=11, steps=[dict(step, kits=['standin', 'other'], agent_id='kr')], kits=kits,
+                     kit_checks=checks)
+        self.assertEqual(self.kit_kinds(), [])
+        self.tearDown()
+        self.setUp()
+        self.kit_run(schema=11, steps=[dict(step, kits=['standin', 'ghost'], agent_id='kr')], kits=kits,
+                     kit_checks=checks)
+        self.assertEqual(self.kit_kinds(), ['kit_unrecorded', 'kit_review_missing'])
+        health = self.health()
+        self.assertIn('WARN: b (2026-11-05): kit ghost was reviewed but the record names no such kit', health)
+        self.assertIn('WARN: b (2026-11-05): task 3 carries kit other but has no kit review step', health)
+        self.tearDown()
+        self.setUp()
+        self.kit_run(schema=11, steps=[dict(step, agent_id='kr')], kits=self.KITS)
+        self.assertEqual(self.kit_kinds(), ['kit_unrecorded', 'kit_review_missing'])
+
+    def test_schema_11_stages_kits_and_finding_kits_reach_json(self):
+        finding = dict(self.KIT_STEP['findings'][0], kit='other')
+        base = {k: v for k, v in self.KIT_STEP.items() if k != 'kit'}
+        steps = [dict(base, kits=['standin', 5, 'other'], findings=[finding]),
+                 dict(self.KIT_STEP, kits='x'), dict(base, kits='x')]
+        kits = [dict(self.KITS[0], stages=['design', 'nonsense', 3, 'review']), dict(self.KITS[0], stages='x')]
+        self.records([run_record(schema=11, categories=2, steps=steps, kits=kits, kit_checks=self.KIT_CHECKS)])
+        run = self.json()['runs'][0]
+        self.assertEqual([(s['kit'], s['kits']) for s in run['steps']],
+                         [(None, ['standin', 'other']), ('standin', ['standin']), (None, [])])
+        self.assertEqual(run['steps'][0]['findings'][0]['kit'], 'other')
+        self.assertEqual([k['stages'] for k in run['kits']], [['design', 'review'], None])
+
+    def test_a_named_exemption_marks_no_task(self):
+        plan = os.path.join(self.root, 'plan.md')
+        with open(plan, 'w') as f:
+            f.write('### Task 3: one\n\n**Kit:** standin\n**Kit:** other exempt: copy only\n\n'
+                    '### Task 5: two\n\n**Kit:** standin [alpha]; tags: motion\n**Kit:** my-kit\n\n'
+                    '### Task 7: three\n\n**Kit:** my-kit exempt: a typo\n**Kit:** exempt: a typo\n')
+        self.schema2_run([SIMPLIFY_STEP], [], schema=11, categories=2, kits=[], plan=plan)
+        texts = [w['text'] for w in self.json()['runs'][0]['warnings'] if w['kind'] == 'kit_unrecorded']
+        self.assertEqual(texts, ['WARN: b (2026-11-05): the plan marks tasks 3, 5 with kit standin but the record '
+                                 'names no such kit',
+                                 'WARN: b (2026-11-05): the plan marks tasks 5 with kit my-kit but the record names '
+                                 'no such kit'])
+
+    def test_schema_prints_the_schema_11_fields(self):
+        schema = json.loads(self.run_report('--schema'))
+        self.assertIn('record format: 11', schema['schema'])
+        for name in ('"kits"', '(schema 11)'):
+            self.assertIn(name, schema['steps'])
+        for name in ('"stages"', '"design"', '"checks"', '"review"', '(schema 11)'):
+            self.assertIn(name, schema['kits'])
 
     def test_a_kit_task_without_its_review_step_is_warned(self):
         self.kit_run(steps=[], rows=())
@@ -3843,7 +3929,8 @@ class HealthCheck(Report):
         self.records([run_record(schema=6, steps=[], kits=kits, kit_checks=checks),
                       run_record(branch='odd', schema=6, steps=[], kits='x', kit_checks=5)])
         runs = {r['record']['branch']: r for r in self.json()['runs']}
-        self.assertEqual(runs['b']['kits'], [{'name': 'k', 'version': None, 'tasks': [1], 'files': ['/f']}])
+        self.assertEqual(runs['b']['kits'], [{'name': 'k', 'version': None, 'tasks': [1], 'files': ['/f'],
+                                              'stages': None}])
         self.assertEqual(runs['b']['kit_checks'], [{'kit': 'k', 'task': None, 'result': 'couldnt_run'}])
         self.assertEqual((runs['odd']['kits'], runs['odd']['kit_checks']), ([], []))
 
@@ -3903,7 +3990,7 @@ class HealthCheck(Report):
     def test_schema_prints_the_schema_10_fields(self):
         schema = json.loads(self.run_report('--schema'))
         self.assertIn('kit_check_runs', schema)
-        self.assertIn('record format: 10', schema['schema'])
+        self.assertIn('record format: 11', schema['schema'])
         for name in ('"implement"', '"rounds"', '"stop"', '"went"', '"decision"', '(schema 10)'):
             self.assertIn(name, schema['steps'])
 

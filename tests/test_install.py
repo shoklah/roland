@@ -38,8 +38,8 @@ PYTHON_WORD = INSTALLER.python_word()
 WINDOWS_ENV = {'env': {INSTALLER.POWERSHELL_TOOL: '0'}} if INSTALLER.WINDOWS else {}
 
 AGENTS = ['final-reviewer.md', 'fix-checker.md', 'implementer-copy.md', 'implementer-escalated.md',
-          'implementer.md', 'kit-reviewer.md', 'plan-reviewer.md', 'plan-simplifier.md', 'plan-writer.md', 'sweeper.md',
-          'task-reviewer.md']
+          'implementer.md', 'kit-reviewer.md', 'plan-reviewer.md', 'plan-simplifier.md', 'plan-writer.md', 'simplifier.md',
+          'sweeper.md', 'task-reviewer.md']
 SCRIPTS = ['failing-test-check.py', 'kit.py', 'replay.py', 'wave.py', 'workflow-report.py']
 SKILLS = ['session-cleanup', 'workflow-dashboard']
 HOOK_FILES = ['guard-agent-dispatch.py', 'guard-main-commit.py', 'remind-context-cap.py',

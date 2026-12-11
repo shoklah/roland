@@ -136,6 +136,7 @@ STEP_KINDS = ('plan_simplify', 'plan_review', 'task_review', 'fix_check', 'simpl
               'kit_review', 'implement')
 SCORED_KINDS = tuple(kind for kind in STEP_KINDS if kind != 'implement')  # the scoreboard's and the page's rows
 KIT_RESULTS = ('passed', 'failed', 'couldnt_run')
+KIT_STAGES = ('design', 'checks', 'review')
 KIT_RULES = '/docs/kits.md'  # the workflow's installed kits rules file, as the end of a read path
 WINDOWS = os.name == 'nt'
 if WINDOWS:
@@ -144,7 +145,7 @@ else:
     import fcntl
 MSYS_DRIVE = re.compile(r'^/([A-Za-z])(?=/|$)')  # a Git Bash path's drive, as /c in /c/Users
 PLAN_TASK = re.compile(r'^### Task (\d+)')
-PLAN_KIT = re.compile(r'^\*\*Kit:\*\* (?!exempt:)([\w-]+)')
+PLAN_KIT = re.compile(r'^\*\*Kit:\*\* (?!exempt:)([\w-]+)(?![\w-])(?! exempt:)')
 
 # The finding category list: its version, its tie-break rule, the validity definitions and a list per area. An id is
 # permanent: a new version adds ids, retires one (kept and marked) or rewords text, and never reuses, renames or removes
@@ -223,7 +224,7 @@ def category_list():
             'areas': [{'area': area, 'steps': list(kinds), 'list': CATEGORIES[key]} for area, kinds, key in AREAS]}
 
 SCHEMA = {
-    'schema': 'int, record format: 10; a record without it is 1',
+    'schema': 'int, record format: 11; a record without it is 1',
     'date': 'ISO 8601 time the run finished',
     'started': 'ISO 8601 time the session named the run\'s path and stage, in its first message',
     'project': 'absolute path of the project',
@@ -264,7 +265,9 @@ SCHEMA = {
              'fix_check steps, "round": N (0 is the first review, fix-checks are 1 to 3), "agent", "model", "effort" '
              '(as dispatched; agent "simplify" for the skill), "agent_id": the agentId the Agent tool returned for the '
              'step\'s dispatch, which names its subagent transcript (every kind but simplify; schema 4), "kit": the '
-             'kit\'s name, on a kit_review step and on a fix-check that kit-reviewer ran (schema 6), "plan_effort": '
+             'kit\'s name, on a kit_review step and on a fix-check that kit-reviewer ran (schema 6), which a record of '
+             'schema 6 to 10 carries; from schema 11 such a step carries "kits": [the names of the kits whose '
+             'checklists the dispatch named] in place of "kit" (schema 11), "plan_effort": '
              '"medium"|"xhigh", on each plan_simplify and plan_review step of a record carrying plan_pair, the plan it '
              'checked (schema 9), "rounds": [N, ...] on an implement step, every round it worked in order: its '
              'launch round, then each round it was resumed for (schema 10), "stop": true on the step at which the run '
@@ -284,7 +287,8 @@ SCHEMA = {
              '"reason" (required for declined and ruled), "closed_round": N, "category": an id from its step\'s '
              'area list in "category_list", the reviewer\'s, "validity": "valid"|"invalid"|"unclear", the '
              'session\'s, by the definitions in "category_list" (schema 5), "label": the kit\'s own name for the rule, on '
-             'a kit_review finding (schema 6), "verdicts": the fix-checker verdicts on the finding in order, one '
+             'a kit_review finding (schema 6), "kit": the kit whose checklist line the finding breaks, on a kit_review '
+             'finding (schema 11), "verdicts": the fix-checker verdicts on the finding in order, one '
              'per fix-check that gave it one; all findings\' verdicts add up to the fix-check steps\' counts, "went": '
              '{"issue": "owner/repo#N"} or {"session": "local_<id>"}, on a deferred or to_owner finding whose '
              'destination the ledger names, absent when unknown (schema 10), "decision": '
@@ -300,7 +304,12 @@ SCHEMA = {
              'waves. tasks still counts plan tasks, fix_rounds includes the waves\' rounds and stops counts a wave stop',
     'kits': 'list of {"name", "version", "tasks": [N, ...] the tasks marked with the kit, [] on a Small run where the kit '
             'covers the branch, "files": [the full paths the implementers\' briefs said to read: the kit\'s guidance '
-            'and the bindings its tasks called for]}, one per kit the run used; absent on a run with none (schema 6)',
+            'and the bindings its tasks called for], "stages": [what the kit has among '
+            + ', '.join(f'"{s}"' for s in KIT_STAGES) + '] (schema 11)}, one per kit the run used; absent on a run with none (schema 6). A design kit '
+            'that applied is listed with "stages": ["design"], "tasks": [] and "files": [], one that did not apply is '
+            'not listed, and an entry without "stages" is read as having all three (schema 11). A design kit is '
+            'listed in the record of the session it acted in: the plan record on the Full path, the run record on '
+            'the Small path',
     'kit_checks': 'list of {"kit", "task": N (absent on a Small run), "result": '
                   + '|'.join(f'"{r}"' for r in KIT_RESULTS) + '}, each kit task\'s last check result; "couldnt_run" '
                   'is a task left "kit not verified" (schema 6)',
@@ -389,7 +398,10 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-03', 'Context cap at 500K on Fable', 'claude-workflow#80'),
            ('2026-12-03', 'Goal names are one slug', 'claude-workflow#83'),
            ('2026-12-04', 'Replay benchmark for the final review', 'claude-workflow#86'),
-           ('2026-12-04', 'The dispatch hook reads a handoff chain', 'claude-workflow#87'))
+           ('2026-12-04', 'The dispatch hook reads a handoff chain', 'claude-workflow#87'),
+           ('2026-12-07', "Simplify's agents start lean", 'claude-workflow#90'),
+           ('2026-12-11', 'Kits: design kits, several kits on one task, shared page lines, sites already served',
+            'claude-workflow#91'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -412,10 +424,10 @@ PLAN_EFFORT_FROM = CHANGE_DAYS['claude-workflow#67']
 LEAN_START_FROM = CHANGE_DAYS['claude-workflow#72']
 START_CAP = 40_000
 RULES_READERS = frozenset({'implementer', 'implementer-copy', 'implementer-escalated', 'task-reviewer', 'final-reviewer',
-                           'plan-simplifier', 'plan-writer', 'plan-reviewer'})
+                           'plan-simplifier', 'plan-writer', 'plan-reviewer', 'simplifier'})
 FIX_WINDOW_DAYS = 14
 NEVER_CONSULT = ('task-reviewer', 'final-reviewer', 'plan-reviewer', 'plan-simplifier', 'fix-checker', 'sweeper',
-                 'kit-reviewer', 'plan-writer')
+                 'kit-reviewer', 'plan-writer', 'simplifier')
 FINDINGS = ('critical', 'important', 'minor', 'unneeded')
 KIT_FINDINGS = FINDINGS[:3]  # kit-reviewer has no unneeded count
 VERDICTS = ('fixed', 'not_proportionate', 'open')
@@ -1608,7 +1620,7 @@ def read_steps(rec):
                                            else None),
                      'category': read_category(f, ids), 'off_list': off_list_category(f, ids),
                      'validity': f.get('validity') if f.get('validity') in VALIDITY else None,
-                     'label': field(f, 'label', str, None),
+                     'label': field(f, 'label', str, None), 'kit': field(f, 'kit', str, None),
                      'kind': field(f, 'kind', str, None), 'summary': field(f, 'summary', str, None),
                      'outcome': f.get('outcome') if f.get('outcome') in OUTCOMES else None,
                      'reason': field(f, 'reason', str, None), 'closed_round': field(f, 'closed_round', int, None),
@@ -1617,8 +1629,11 @@ def read_steps(rec):
                      'decision': f.get('decision') if f.get('decision') in DECISIONS else None}
                     for f in field(step, 'findings', list, []) if isinstance(f, dict)]
         rounds = field(step, 'rounds', list, None)
+        kit, kits = field(step, 'kit', str, None), field(step, 'kits', list, None)
         steps.append({'step': step['step'], 'task': field(step, 'task', int, None),
-                      'wave': field(step, 'wave', str, None), 'kit': field(step, 'kit', str, None),
+                      'wave': field(step, 'wave', str, None), 'kit': kit,
+                      'kits': ([k for k in kits if isinstance(k, str)] if kits is not None
+                               else [kit] if kit is not None else []),
                       'round': field(step, 'round', int, None), 'agent': field(step, 'agent', str, None),
                       'model': field(step, 'model', str, None), 'effort': field(step, 'effort', str, None),
                       'agent_id': field(step, 'agent_id', str, None),
@@ -1653,10 +1668,12 @@ def read_waves(rec):
 
 def read_kits(rec):
     """The record's kits, cleaned: an entry that isn't a dict with a string name is dropped, other bad values read as
-    absent."""
+    absent; an entry with no list in stages reads as None, every stage, and a stage not in KIT_STAGES is dropped."""
     return [{'name': k['name'], 'version': field(k, 'version', str, None),
              'tasks': [t for t in field(k, 'tasks', list, []) if isinstance(t, int) and not isinstance(t, bool)],
-             'files': [f for f in field(k, 'files', list, []) if isinstance(f, str)]}
+             'files': [f for f in field(k, 'files', list, []) if isinstance(f, str)],
+             'stages': (None if (stages := field(k, 'stages', list, None)) is None
+                        else [s for s in stages if s in KIT_STAGES])}
             for k in field(rec, 'kits', list, []) if isinstance(k, dict) and isinstance(k.get('name'), str)]
 
 
@@ -3028,27 +3045,31 @@ def plan_kits(run):
 
 
 def check_kits(run, path, end, dispatches):
-    """Problems in a schema 6 run's kits: one the plan marks or a kit review names that the record lacks, a kit task
-    with no kit review step, no check or a check that did not pass, the kits rules file unread in the main
+    """Problems in a schema 6 run's kits: one the plan marks or a kit review names that the record lacks (a review
+    step naming no kit too), a kit task with no kit review step naming the kit or no check, each only when the
+    kit's stages are None or hold review or checks, a check that did not pass, the kits rules file unread in the main
     transcripts, and a kit file no reader read, the readers being the main transcripts and the implementers."""
     problems, names = [], {k['name'] for k in run['kits']}
     planned = plan_kits(run) or {}
     problems += [problem('kit_unrecorded', f"the plan marks tasks {', '.join(map(str, tasks))} with kit {name} but "
                                            'the record names no such kit')
                  for name, tasks in planned.items() if name not in names]
-    problems += [problem('kit_unrecorded', f"kit {s['kit']} was reviewed but the record names no such kit", step=s)
-                 for s in run['steps'] if s['step'] == 'kit_review' and s['kit'] not in names]
+    problems += [problem('kit_unrecorded', f"kit {name} was reviewed but the record names no such kit", step=s)
+                 for s in run['steps'] if s['step'] == 'kit_review'
+                 for name in s['kits'] or [None] if name not in names]
     for kit in run['kits']:
         name = kit['name']
+        stages = KIT_STAGES if kit['stages'] is None else kit['stages']
         for t in kit['tasks'] or [None]:
             on = f' on task {t}' if t is not None else ''
-            if not any(s['step'] == 'kit_review' and s['kit'] == name and (t is None or s['task'] in (t, None))
-                       for s in run['steps']):
+            if 'review' in stages and not any(
+                    s['step'] == 'kit_review' and name in s['kits'] and (t is None or s['task'] in (t, None))
+                    for s in run['steps']):
                 text = (f"task {t} carries kit {name} but has no kit review step" if t is not None
                         else f"kit {name} has no kit review step")
                 problems.append(problem('kit_review_missing', text, step={'step': 'kit_review', 'task': t}))
             checks = [c for c in run['kit_checks'] if c['kit'] == name and (t is None or c['task'] == t)]
-            if not checks:
+            if not checks and 'checks' in stages:
                 problems.append(problem('kit_check_missing', f"kit {name}'s checks did not run{on}"))
             problems += [problem('kit_unverified', f"kit {name}'s checks ended {c['result']}{on}")
                          for c in checks if c['result'] != 'passed']

@@ -15,6 +15,6 @@ You write one implementation plan from an approved spec. The dispatch prompt giv
 - Read no other plan: nothing under `docs/superpowers/plans/` written today but your output path, and nothing under `~/.claude/workflow-archive/` but your output path. Never read `~/.claude/docs/plan-pairs.md`.
 - Where the spec leaves open something that would change the plan, never guess. Stop with `NEEDS_CONTEXT` and list your questions. The session answers them in the spec and resumes you.
 - When resumed with `plan-simplifier` or `plan-reviewer` findings, apply them to your plan and report each one applied or declined, with a reason.
-- Follow the workflow's kit rules: when the project's `CLAUDE.md` names a kit under `## Kits`, read `~/.claude/docs/kits.md` and mark kit tasks with `**Kit:**`, finding each kit through `/usr/bin/python3 -I ~/.claude/scripts/kit.py show <name>`.
+- Follow the workflow's kit rules: when the project's `CLAUDE.md` names a kit under `## Kits`, read `~/.claude/docs/kits.md` and mark kit tasks with `**Kit:**`, one line per kit that fits a task, finding each kit through `/usr/bin/python3 -I ~/.claude/scripts/kit.py show <name>`. The `- pages` entry is no kit and is never looked up, and a design kit marks no task.
 - You never consult the advisor.
 - End your report with the plan path and its task count. It has no count line.

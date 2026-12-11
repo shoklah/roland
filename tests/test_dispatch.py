@@ -4,6 +4,7 @@ Run with: /usr/bin/python3 -I tests/test_dispatch.py
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -139,10 +140,9 @@ class UnnamedDispatches(HookFixture):
         self.assertRegex(self.reason(DENY[0]), 'named agent.*model')
 
     def test_the_refusal_names_the_agents_to_use(self):
-        reason = self.reason(DENY[0])
-        for name in ['implementer', 'implementer-copy', 'implementer-escalated', 'plan-reviewer', 'plan-simplifier',
-                     'task-reviewer', 'fix-checker', 'final-reviewer']:
-            self.assertIn(name, reason)
+        named = re.search(r'\(([^)]*)\)', self.reason(DENY[0])).group(1).split(', ')
+        self.assertEqual(named, ['implementer', 'implementer-copy', 'implementer-escalated', 'plan-reviewer',
+                                 'plan-simplifier', 'simplifier', 'task-reviewer', 'fix-checker', 'final-reviewer'])
 
     def test_everything_else_stays_silent(self):
         for tool_input in SILENT:

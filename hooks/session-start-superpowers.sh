@@ -25,7 +25,7 @@ load karpathy-guidelines-session-start "$HOME/.claude/plugins/marketplaces/karpa
 # Prints the installed kits as kit.py list prints them, empty lists included; a session with no block runs kit.py list itself.
 if kits=$(/usr/bin/python3 -I "$HOME/.claude/scripts/kit.py" list 2>/dev/null); then
   echo '<kits-session-start>'
-  echo 'The kits installed on this machine, as `kit.py list` prints them. The **Kits** bullet of the agentic workflow says when to offer one.'
+  echo 'The kits installed on this machine, as `kit.py list` prints them. The **Kits** bullet of the agentic workflow says when to offer one. The message that names a Small or Full path offers each kit below that fits and that `## Kits` in the project `CLAUDE.md` neither names nor declines, or carries the line `Kits: none fit`.'
   printf '%s\n' "$kits"
   echo '</kits-session-start>'
 else

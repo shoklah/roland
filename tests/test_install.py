@@ -42,7 +42,7 @@ AGENTS = ['final-reviewer.md', 'fix-checker.md', 'implementer-copy.md', 'impleme
           'sweeper.md', 'task-reviewer.md']
 SCRIPTS = ['failing-test-check.py', 'kit.py', 'replay.py', 'wave.py', 'workflow-report.py']
 SKILLS = ['session-cleanup', 'workflow-dashboard']
-HOOK_FILES = ['guard-agent-dispatch.py', 'guard-main-commit.py', 'remind-context-cap.py',
+HOOK_FILES = ['guard-agent-dispatch.py', 'guard-main-commit.py', 'remind-context-cap.py', 'remind-kit-offer.py',
               'session-start-superpowers.sh']
 HOOK_TESTS = ['settings-snippet.json', 'test_dispatch.py', 'test_hooks.py']
 START = '<!-- agentic-workflow:start -->'
@@ -53,8 +53,10 @@ GUARD = {'type': 'command', 'command': '/usr/bin/python3 -I "$HOME/.claude/hooks
 SESSION = {'type': 'command', 'command': 'sh "$HOME/.claude/hooks/session-start-superpowers.sh"', 'timeout': 5}
 DISPATCH_GROUP = {'matcher': 'Agent', 'hooks': [
     {'type': 'command', 'command': PYTHON_WORD + ' -I "$HOME/.claude/hooks/guard-agent-dispatch.py"', 'timeout': 10}]}
-STOP_GROUP = {'hooks': [
+CONTEXT_CAP_GROUP = {'hooks': [
     {'type': 'command', 'command': PYTHON_WORD + ' -I "$HOME/.claude/hooks/remind-context-cap.py"', 'timeout': 10}]}
+KIT_OFFER_GROUP = {'hooks': [
+    {'type': 'command', 'command': PYTHON_WORD + ' -I "$HOME/.claude/hooks/remind-kit-offer.py"', 'timeout': 10}]}
 SETTINGS = {
     'hooks': {
         'SessionStart': [{'matcher': 'startup|clear|compact', 'hooks': [SESSION]}],
@@ -68,7 +70,7 @@ SETTINGS_AFTER = {
     'hooks': {
         'SessionStart': [{'matcher': 'startup|clear|compact', 'hooks': [SESSION]}],
         'PreToolUse': [{'matcher': 'Bash', 'hooks': [OTHER, GUARD]}, DISPATCH_GROUP],
-        'Stop': [STOP_GROUP],
+        'Stop': [CONTEXT_CAP_GROUP, KIT_OFFER_GROUP],
     },
     'enabledPlugins': {'superpowers@claude-plugins-official': True},
     'someUnknownKey': {'nested': [1, 2.5, None, 'é']},
@@ -172,7 +174,7 @@ class Hooks(HomeFixture):
 
     def test_hooks_creates_settings_when_there_is_none(self):
         self.ok('hooks')
-        self.assertEqual(self.settings(), {'hooks': {'PreToolUse': [DISPATCH_GROUP], 'Stop': [STOP_GROUP]}, **WINDOWS_ENV})
+        self.assertEqual(self.settings(), {'hooks': {'PreToolUse': [DISPATCH_GROUP], 'Stop': [CONTEXT_CAP_GROUP, KIT_OFFER_GROUP]}, **WINDOWS_ENV})
 
     def test_installed_hook_tests_still_run_from_their_new_folder(self):
         self.write_settings(SETTINGS)
@@ -197,7 +199,7 @@ class Hooks(HomeFixture):
             {'type': 'command', 'command': "/usr/bin/python3 -I '/Users/me/.claude/hooks/guard-agent-dispatch.py'",
              'timeout': 30}]}
         before = dict(SETTINGS, hooks=dict(SETTINGS['hooks'], PreToolUse=SETTINGS['hooks']['PreToolUse'] + [edited],
-                                           Stop=[STOP_GROUP]), **WINDOWS_ENV)
+                                           Stop=[CONTEXT_CAP_GROUP, KIT_OFFER_GROUP]), **WINDOWS_ENV)
         self.write_settings(before)
         first = read(self.path('settings.json'), 'rb')
         p = self.ok('hooks')
@@ -210,7 +212,7 @@ class Hooks(HomeFixture):
              'timeout': 30}]}
         before = dict(SETTINGS, hooks=dict(SETTINGS['hooks'],
                                            PreToolUse=SETTINGS['hooks']['PreToolUse'] + [DISPATCH_GROUP],
-                                           Stop=[edited]), **WINDOWS_ENV)
+                                           Stop=[edited, KIT_OFFER_GROUP]), **WINDOWS_ENV)
         self.write_settings(before)
         first = read(self.path('settings.json'), 'rb')
         p = self.ok('hooks')
@@ -221,7 +223,7 @@ class Hooks(HomeFixture):
         other = {'hooks': [{'type': 'command', 'command': 'other-tool hook'}]}
         self.write_settings(dict(SETTINGS, hooks=dict(SETTINGS['hooks'], Stop=[other])))
         self.ok('hooks')
-        self.assertEqual(self.settings()['hooks']['Stop'], [other, STOP_GROUP])
+        self.assertEqual(self.settings()['hooks']['Stop'], [other, CONTEXT_CAP_GROUP, KIT_OFFER_GROUP])
 
     def test_the_dispatch_command_under_another_matcher_is_not_the_agent_hook(self):
         elsewhere = {'matcher': 'Bash', 'hooks': [DISPATCH_GROUP['hooks'][0]]}

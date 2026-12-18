@@ -1,5 +1,9 @@
 # roland
 
+## Kits
+
+- ui: declined
+
 ## Code conventions
 
 - The run log only grows: no record is dropped or rewritten when its format changes, and every reader handles every past `schema` version, treating a missing field as absent.
@@ -56,6 +60,9 @@
 - A call's context cap is its own model's, from `caps`: `FABLE_CAP` on Fable, else `CONTEXT_CAP`; the reporter's `cap_at` applies the Fable cap only from `FABLE_CAP_FROM`, and the hook, judging live sessions, has no date.
 - `context.over_cap` and `calls_over_cap` judge each call by its own model's cap (`cap_at`) under the same key and `version`, the caps exported only as `totals.context_caps`; `calls_over_cap` skips a later call only when it is under a raised cap.
 - A handoff or compaction offer is a button whose label matches `OFFER_LABEL`, in the next-step box or a question dialog; a handoff (in the reporter once its `start_session` call started a session or proposed a task card, in the hook at the call), an own ledger write that `added_handoffs` gives a new label and a compaction count too, and a question's text never does.
+- A kit decision is a line starting `Kits:` or `**Kits:**` in an assistant text block, or a `wrap_up` action or `AskUserQuestion` option whose label `KIT_OFFER_LABEL` matches; one anywhere in the transcript settles the session, and a read of `kits.md` never counts.
+- The kit offer hook's trigger is an assistant text block where a capitalised `Small` or `Full` sits next to `path` (`PATH_NAMED`), so a path is named in those words; a session whose first own user row names a `docs/superpowers/plans/` `.md` file or holds a line starting `HANDOFF_MARKER` is exempt; it has no `--health` check and no count of holds.
+- The kit offer hook reaches kits only through `kit.py list`, and reads the project's `## Kits` from the `CLAUDE.md` in the nearest folder at or above `cwd` that holds `.git`, else in `cwd`.
 - A turn end (`stop_hook_summary`) is held only when the row just before it is a Stop hook's `hook_blocking_error` attachment; `hookErrors` alone never marks a hold, since a failed hook fills it too.
 - A kit's folder is found only through `scripts/kit.py`, by name: no instruction, hook or reporter code holds a kit path, and the reporter reads a run's kits from its record, never from a kit's files.
 - Nothing in the reporter, the hooks, `kit.py` or an agent's name is specific to one kit; a kit's own words reach the record only as values (`kit`, `label`).
@@ -74,7 +81,8 @@
 - A stage's meaning goes by the day it was read, the run's started day else its date, through `stage_tables(stage_day(run))`: `PAST_RECOMMENDED` before the install day of `claude-workflow#57`, `PACE_RECOMMENDED` from it until the install day of `claude-workflow#67`, when the plan seat gained its effort, `RECOMMENDED` after, both neighbours on either install day and every table with no day; a difference counts only against every table of that day, and `stage_model_differs` warns only when every table calls for Opus; `agent_off_pin` reads a run's stage after `claude-workflow#57` mapped to the old names (`{'2': '3', '3': 'out'}`), and `PAST_PINS` stays per dispatch day.
 - `PRICES` gets a row for each model the transcripts show; a model it lacks, by message or advisor iteration, is warned as `unpriced_model` under its stripped ID, never priced by guess.
 - `kit.py list` lists a kit only when `show` would accept it and names every other folder under `refused` with `show`'s reason, so one broken kit never hides the rest.
-- The startup hook's kit block is `kit.py list`'s JSON as printed, inside `<kits-session-start>`, whenever the command succeeds, empty lists included, so a session with no block runs `kit.py list` itself; the hook reaches kits only through `kit.py`.
+- The startup hook's kit block is an intro line, then `kit.py list`'s JSON as printed, inside `<kits-session-start>`, whenever the command succeeds, empty lists included, so a session with no block runs `kit.py list` itself; the hook reaches kits only through `kit.py`.
+- The kit block's intro is the kit offer rule's always-loaded home, since the **Kits** bullet stays a pointer: the message that names a Small or Full path offers each listed kit that fits and `## Kits` neither names nor declines, or carries the line `Kits: none fit`.
 - A `- <name>: declined` line under a project's `## Kits` names no kit: it only stops that kit's suggestion in that project.
 - A `- pages` entry under a project's `## Kits` names no kit and is never looked up: it holds the page lines every kit shares (`serve`, `base-url`, `checks-from`, `screens`, `known-failures`), read before a kit's own line.
 - Usage estimates are computed while transcripts are read, from the module-level `RATES`, so `report_data` sets `GRIDS`, `NO_FABLE` and `RATES` before any `Transcripts` is built, the `lru_cache`d `sub_usage` included; a `Transcripts` built before then exports null estimates.

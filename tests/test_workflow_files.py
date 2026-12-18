@@ -315,7 +315,7 @@ class AgentFiles(unittest.TestCase):
                      '<kit>: <line\'s name>', 'one `kit-reviewer` dispatch per task', '**Already served:**',
                      'no `{port}`', 'starts and stops nothing', 'before it dispatches the implementer',
                      'never marked into a wave', '`stages`', 'carries `kits`', 'the plan record on the Full path',
-                     'there is no dispatch', 'one server',):
+                     'there is no dispatch', 'one server', '`Kits: none fit`', 'remind-kit-offer.py',):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 

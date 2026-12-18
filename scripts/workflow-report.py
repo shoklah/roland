@@ -401,7 +401,8 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-04', 'The dispatch hook reads a handoff chain', 'claude-workflow#87'),
            ('2026-12-07', "Simplify's agents start lean", 'claude-workflow#90'),
            ('2026-12-11', 'Kits: design kits, several kits on one task, shared page lines, sites already served',
-            'claude-workflow#91'))
+            'claude-workflow#91'),
+           ('2026-12-18', "The kit offer is checked at the turn's end", 'claude-workflow#93'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.

@@ -19,6 +19,7 @@ GUARD = os.path.join(HOOKS_DIR, 'guard-main-commit.py')
 SESSION_START = os.path.join(HOOKS_DIR, 'session-start-superpowers.sh')
 SNIPPET = os.path.join(HERE, 'settings-snippet.json')
 CONTEXT_CAP_HOOK = os.path.join(HOOKS_DIR, 'remind-context-cap.py')
+KIT_OFFER_HOOK = os.path.join(HOOKS_DIR, 'remind-kit-offer.py')
 REPORTER = os.path.join(HERE, '..', 'scripts', 'workflow-report.py')
 KIT_SCRIPT = os.path.join(HERE, '..', 'scripts', 'kit.py')
 STANDIN_KIT = os.path.join(HERE, 'kits', 'standin')
@@ -654,6 +655,26 @@ class LeavesEverythingElseAlone(RepoFixture):
                 self.assertIsNone(self.decision(command, cwd='main'))
 
 
+def install_kit_script(home, body=None):
+    """Puts kit.py, or a script holding BODY, where the hooks look for it under HOME."""
+    os.makedirs(f'{home}/.claude/scripts')
+    if body is None:
+        shutil.copy(KIT_SCRIPT, f'{home}/.claude/scripts/kit.py')
+    else:
+        with open(f'{home}/.claude/scripts/kit.py', 'w') as f:
+            f.write(body)
+
+
+def install_kit(home, name='standin', **changes):
+    """Copies the stand-in kit into HOME as the kit NAME, with CHANGES applied to its manifest."""
+    folder = f'{home}/.claude/kits/{name}'
+    shutil.copytree(STANDIN_KIT, folder)
+    with open(f'{folder}/kit.json') as f:
+        manifest = dict(json.load(f), name=name, **changes)
+    with open(f'{folder}/kit.json', 'w') as f:
+        json.dump(manifest, f)
+
+
 class SessionStart(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix='session-start-test-')
@@ -682,24 +703,6 @@ class SessionStart(unittest.TestCase):
         return subprocess.run(['sh', self.hook], input='{"hook_event_name":"SessionStart","source":"startup"}',
                               capture_output=True, text=True, encoding='utf-8', timeout=10,
                               env=dict(CLEAN_ENV, HOME=home, USERPROFILE=home))
-
-    def install_kit_script(self, body=None):
-        """Puts kit.py, or a script holding BODY, where the hook looks for it."""
-        os.makedirs(f'{self.home}/.claude/scripts')
-        if body is None:
-            shutil.copy(KIT_SCRIPT, f'{self.home}/.claude/scripts/kit.py')
-        else:
-            with open(f'{self.home}/.claude/scripts/kit.py', 'w') as f:
-                f.write(body)
-
-    def install_kit(self, **changes):
-        """Copies the stand-in kit into the temp home, with CHANGES applied to its manifest."""
-        folder = f'{self.home}/.claude/kits/standin'
-        shutil.copytree(STANDIN_KIT, folder)
-        with open(f'{folder}/kit.json') as f:
-            manifest = dict(json.load(f), **changes)
-        with open(f'{folder}/kit.json', 'w') as f:
-            json.dump(manifest, f)
 
     def kit_block(self, stdout):
         """The lines the hook printed between its kit tags."""
@@ -737,12 +740,14 @@ class SessionStart(unittest.TestCase):
     def test_prints_the_kit_list_after_the_guidelines(self):
         self.install_linked_skill('FIXTURE RULE BODY\n')
         self.install_guidelines('FIXTURE GUIDELINE BODY\n')
-        self.install_kit_script()
-        self.install_kit()
+        install_kit_script(self.home)
+        install_kit(self.home)
         p = self.run_hook(self.home)
         self.assertLess(p.stdout.index('FIXTURE GUIDELINE BODY'), p.stdout.index('<kits-session-start>'))
         intro, listed = self.kit_block(p.stdout)
         self.assertIn('kit.py list', intro)
+        self.assertIn('names a Small or Full path', intro)
+        self.assertIn('`Kits: none fit`', intro)
         with open(f'{STANDIN_KIT}/kit.json') as f:
             applies_when = json.load(f)['applies_when']
         self.assertEqual(json.loads(listed), {'status': 'ok', 'refused': [], 'kits': [
@@ -751,23 +756,23 @@ class SessionStart(unittest.TestCase):
     @KIT_TESTS
     def test_no_kit_still_prints_an_empty_list(self):
         # A session with no block runs kit.py list itself, so an empty list is printed, not left out.
-        self.install_kit_script()
+        install_kit_script(self.home)
         p = self.run_hook(self.home)
         self.assertEqual(json.loads(self.kit_block(p.stdout)[1]), {'status': 'ok', 'kits': [], 'refused': []})
         self.assertNotIn('kit.py', p.stderr)
 
     @KIT_TESTS
     def test_a_refused_kit_reaches_the_block(self):
-        self.install_kit_script()
-        self.install_kit(format=2)
+        install_kit_script(self.home)
+        install_kit(self.home, format=2)
         listed = json.loads(self.kit_block(self.run_hook(self.home).stdout)[1])
         self.assertEqual((listed['kits'], listed['refused'][0]['name']), ([], 'standin'))
 
     @KIT_TESTS
     def test_a_kit_sentence_with_quotes_and_backslashes_is_printed_unchanged(self):
         sentence = 'Say "hi"\n then C:\\temp'
-        self.install_kit_script()
-        self.install_kit(applies_when=sentence)
+        install_kit_script(self.home)
+        install_kit(self.home, applies_when=sentence)
         listed = json.loads(self.kit_block(self.run_hook(self.home).stdout)[1])
         self.assertEqual(listed['kits'][0]['applies_when'], sentence)
 
@@ -783,7 +788,7 @@ class SessionStart(unittest.TestCase):
         self.check_no_kit_block_and_the_skill_still_prints()
 
     def test_a_failing_kit_script_is_noted_and_the_skill_still_prints(self):
-        self.install_kit_script('import sys\nsys.exit(1)\n')
+        install_kit_script(self.home, 'import sys\nsys.exit(1)\n')
         self.check_no_kit_block_and_the_skill_still_prints()
 
     # CI machines have no real ~/.claude; everywhere else a missing file must fail, not skip.
@@ -804,7 +809,7 @@ class SettingsSnippet(unittest.TestCase):
         self.home = tempfile.mkdtemp(prefix='snippet-test-')
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         os.makedirs(f'{self.home}/.claude/hooks')
-        for hook in (GUARD, SESSION_START):
+        for hook in (GUARD, SESSION_START, KIT_OFFER_HOOK):
             install_hook(hook, os.path.join(self.home, '.claude', 'hooks', os.path.basename(hook)))
         with open(SNIPPET) as f:
             self.hooks = json.load(f)['hooks']
@@ -835,6 +840,237 @@ class SettingsSnippet(unittest.TestCase):
         p = self.run_command(self.commands('SessionStart')[0], '{}')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('FIXTURE RULE BODY', p.stdout)
+
+    @KIT_TESTS
+    def test_kit_offer_command_holds_a_turn_that_names_a_path(self):
+        install_kit_script(self.home)
+        install_kit(self.home)
+        command = next(c for c in self.commands('Stop') if 'remind-kit-offer' in c)
+        transcript = f'{self.home}/session.jsonl'
+        with open(transcript, 'w', encoding='utf-8') as f:
+            f.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Path: Full'}]}}) + '\n')
+        p = self.run_command(command, json.dumps({'transcript_path': transcript, 'cwd': self.home,
+                                                  'stop_hook_active': False}))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)['decision'], 'block')
+
+
+def user(text):
+    return {'type': 'user', 'message': {'role': 'user', 'content': text}}
+
+
+def say(text):
+    return {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': text}]}}
+
+
+def tool_row(name, **tool_input):
+    return {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+        {'type': 'tool_use', 'id': f'toolu_{name}', 'name': name, 'input': tool_input}]}}
+
+
+# The shape of a first turn that reviews the request and names the path, with no kit offer and no Kits: line.
+REVIEW_TURN = [user("Let's rework this landing page: example.test"),
+               say('Let me look at the page first.'),
+               tool_row('Bash', command='ls'),
+               tool_row('mcp__Claude_Browser__navigate', url='https://example.test'),
+               say('**Path: Full.** This reworks the landing page from scratch, so it goes through design, then '
+                   'plan, then build.\n\nGoal: landing-page\n\nThree directions: ...')]
+
+
+def definition(name, path):
+    """The source text of the top-level function name in the file at path."""
+    with open(path, encoding='utf-8') as f:
+        found = re.search(rf'\ndef {name}\([^)]*\):\n(?:    .*\n|\n(?=    ))*', f.read())
+    assert found, (name, path)
+    return found.group(0)
+
+
+@KIT_TESTS
+class KitOfferHook(unittest.TestCase):
+    KIT_REASON = ("This session named a Small or Full path, and the project's `## Kits` neither names nor declines: "
+                  '{}. Before ending this turn: if the request fits one, read ~/.claude/docs/kits.md and offer it as '
+                  '**Suggest** says, with buttons labelled "Use it", "Not now" and "Never here"; if none fits, or the '
+                  'path is Direct, write the line `Kits: none fit`.')
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix='kit-offer-test-')
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        install_kit_script(self.home)
+        self.project = f'{self.home}/project'  # no CLAUDE.md, no .git
+        os.makedirs(self.project)
+        self.path = f'{self.home}/session.jsonl'
+        with open(f'{STANDIN_KIT}/kit.json') as f:
+            self.applies_when = json.load(f)['applies_when']
+
+    def kits_section(self, *lines, folder=None):
+        with open(os.path.join(folder or self.project, 'CLAUDE.md'), 'w') as f:
+            f.write('# p\n\n## Kits\n' + ''.join(line + '\n' for line in lines))
+
+    def run_raw(self, stdin):
+        p = subprocess.run([PYTHON, '-I', KIT_OFFER_HOOK], input=stdin, capture_output=True, text=True,
+                           encoding='utf-8', timeout=30, env=dict(CLEAN_ENV, HOME=self.home, USERPROFILE=self.home))
+        return p.returncode, p.stdout
+
+    def run_hook(self, rows, **extra):
+        with open(self.path, 'w') as f:
+            f.writelines(json.dumps(row) + '\n' for row in rows)
+        payload = {'transcript_path': self.path, 'cwd': self.project, 'stop_hook_active': False, **extra}
+        return self.run_raw(json.dumps(payload))
+
+    def reason(self, *kits):
+        return self.KIT_REASON.format('; '.join(f'{name} (applies when: {sentence})' for name, sentence in kits))
+
+    def assert_holds(self, result, reason):
+        code, out = result
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {'decision': 'block', 'reason': reason})
+
+    def assert_quiet(self, result):
+        self.assertEqual(result, (0, ''))
+
+    def test_holds_a_first_turn_that_reviews_and_names_the_full_path(self):
+        install_kit(self.home)
+        self.assert_holds(self.run_hook(REVIEW_TURN), self.reason(('standin', self.applies_when)))
+
+    def test_says_nothing_with_no_path_named(self):
+        install_kit(self.home)
+        self.assert_quiet(self.run_hook(REVIEW_TURN[:-1] + [say('Three directions: ...')]))
+
+    def test_says_nothing_on_the_direct_path(self):
+        install_kit(self.home)
+        self.assert_quiet(self.run_hook(REVIEW_TURN[:-1] + [say('**Path: Direct**, a docs edit.')]))
+
+    def test_a_lower_case_full_path_is_no_path_naming(self):
+        install_kit(self.home)
+        self.assert_quiet(self.run_hook(REVIEW_TURN[:-1] + [say('Print the full path of the file.')]))
+
+    def test_each_path_wording_holds(self):
+        install_kit(self.home)
+        for text in ('Path: **Small**', '**Path:** Full', 'Path: Full', 'This takes the Small path.',
+                     'A Small-path change.'):
+            with self.subTest(text=text):
+                self.assert_holds(self.run_hook(REVIEW_TURN[:-1] + [say(text)]),
+                                  self.reason(('standin', self.applies_when)))
+
+    def test_a_kits_line_settles_it(self):
+        install_kit(self.home)
+        for rows in (REVIEW_TURN + [say('Kits: none fit')],
+                     REVIEW_TURN[:-1] + [say('Path: Full\n**Kits:** standin offered')]):
+            with self.subTest(rows=rows[-1]):
+                self.assert_quiet(self.run_hook(rows))
+
+    def test_a_kits_line_quoted_mid_sentence_is_no_decision(self):
+        install_kit(self.home)
+        self.assert_holds(self.run_hook(REVIEW_TURN + [say('I should write the line `Kits: none fit`.')]),
+                          self.reason(('standin', self.applies_when)))
+
+    def test_an_offer_settles_it(self):
+        install_kit(self.home)
+        for offer in (tool_row('mcp__ccd_turn__wrap_up', recap='r', ask='Use the kit?',
+                           actions=[{'label': 'Use it'}, {'label': 'Not now'}]),
+                      tool_row('AskUserQuestion', questions=[{'question': 'q', 'options': [{'label': 'Never here'}]}])):
+            with self.subTest(offer=offer['message']['content'][0]['name']):
+                self.assert_quiet(self.run_hook(REVIEW_TURN + [offer]))
+
+    def test_reading_the_kit_rules_is_no_decision(self):
+        install_kit(self.home)
+        rows = REVIEW_TURN + [tool_row('Read', file_path='/h/.claude/docs/kits.md'),
+                              tool_row('Bash', command='cat ~/.claude/docs/kits.md')]
+        self.assert_holds(self.run_hook(rows), self.reason(('standin', self.applies_when)))
+
+    def test_a_project_that_names_the_kit_is_left_alone(self):
+        install_kit(self.home)
+        for lines in (('- standin',), ('- standin [alpha]', '  - serve: x'), ('- standin: declined, not here',)):
+            with self.subTest(lines=lines):
+                self.kits_section(*lines)
+                self.assert_quiet(self.run_hook(REVIEW_TURN))
+
+    def test_only_lines_under_the_kits_heading_count(self):
+        install_kit(self.home)
+        with open(f'{self.project}/CLAUDE.md', 'w') as f:
+            f.write('## Other\n- standin\n\n## Kits\n- pages\n  - standin: x\n\n## After\n- standin\n')
+        self.assert_holds(self.run_hook(REVIEW_TURN), self.reason(('standin', self.applies_when)))
+
+    def test_names_only_the_undecided_kit(self):
+        install_kit(self.home)
+        install_kit(self.home, 'other', applies_when='Other.')
+        self.kits_section('- standin: declined')
+        self.assert_holds(self.run_hook(REVIEW_TURN), self.reason(('other', 'Other.')))
+
+    def test_names_every_undecided_kit_in_list_order(self):
+        install_kit(self.home)
+        install_kit(self.home, 'other', applies_when='Other.')
+        self.assert_holds(self.run_hook(REVIEW_TURN),
+                          self.reason(('other', 'Other.'), ('standin', self.applies_when)))
+
+    def test_reads_the_repo_root_from_a_subfolder(self):
+        install_kit(self.home)
+        os.makedirs(f'{self.project}/.git')
+        os.makedirs(f'{self.project}/web')
+        self.kits_section('- standin')
+        self.assert_quiet(self.run_hook(REVIEW_TURN, cwd=f'{self.project}/web'))
+
+    def test_without_a_repo_reads_the_cwd_only(self):
+        install_kit(self.home)
+        self.kits_section('- standin', folder=self.home)
+        self.assert_holds(self.run_hook(REVIEW_TURN), self.reason(('standin', self.applies_when)))
+
+    def test_a_plan_start_makes_no_offer(self):
+        install_kit(self.home)
+        first = user('Background (from the session that started this one):\n'
+                     'Implement docs/superpowers/plans/2026-12-18-x.md')
+        self.assert_quiet(self.run_hook([first] + REVIEW_TURN[1:]))
+
+    def test_a_handoff_start_makes_no_offer(self):
+        install_kit(self.home)
+        text = 'Task:\nHandoff 2: carry on.\n\nPath: Full.'
+        for first in (user(text), user([{'type': 'text', 'text': text}])):
+            with self.subTest(content=type(first['message']['content']).__name__):
+                self.assert_quiet(self.run_hook([first] + REVIEW_TURN[1:]))
+
+    def test_a_forks_copied_first_row_exempts_nothing(self):
+        install_kit(self.home)
+        copied = dict(user('Implement docs/superpowers/plans/2026-12-18-x.md'), sessionId='other')
+        rows = [copied] + [dict(row, sessionId='session') for row in REVIEW_TURN]
+        self.assert_holds(self.run_hook(rows), self.reason(('standin', self.applies_when)))
+
+    def test_says_nothing_while_a_stop_hook_is_active(self):
+        install_kit(self.home)
+        self.assert_quiet(self.run_hook(REVIEW_TURN, stop_hook_active=True))
+
+    def test_says_nothing_with_no_kit_installed(self):
+        self.assert_quiet(self.run_hook(REVIEW_TURN))
+
+    def test_a_missing_or_failing_kit_script_ends_the_turn(self):
+        install_kit(self.home)
+        script = f'{self.home}/.claude/scripts/kit.py'
+        os.remove(script)
+        self.assert_quiet(self.run_hook(REVIEW_TURN))
+        for body in ('import sys\nsys.exit(1)\n', "print('not json')\n"):
+            with self.subTest(body=body):
+                with open(script, 'w') as f:
+                    f.write(body)
+                self.assert_quiet(self.run_hook(REVIEW_TURN))
+
+    def test_a_broken_line_before_the_path_naming_is_skipped(self):
+        install_kit(self.home)
+        lines = [json.dumps(row) + '\n' for row in REVIEW_TURN]
+        with open(self.path, 'w') as f:
+            f.writelines(lines[:1] + ['{"type": "assistant", "Path: Full" not json\n', '["assistant", "Path: Full"]\n']
+                         + lines[1:])
+        payload = {'transcript_path': self.path, 'cwd': self.project, 'stop_hook_active': False}
+        self.assert_holds(self.run_raw(json.dumps(payload)), self.reason(('standin', self.applies_when)))
+
+    def test_an_unreadable_transcript_ends_the_turn(self):
+        install_kit(self.home)
+        missing = f'{self.home}/missing.jsonl'
+        self.assert_quiet(self.run_raw(json.dumps({'transcript_path': missing, 'cwd': self.project,
+                                                   'stop_hook_active': False})))
+        self.assert_quiet(self.run_raw('not json'))
+
+    def test_a_payload_with_no_string_cwd_ends_the_turn(self):
+        install_kit(self.home)
+        self.assert_quiet(self.run_hook(REVIEW_TURN, cwd=None))
 
 
 class ContextCapHook(unittest.TestCase):
@@ -1030,42 +1266,46 @@ class ContextCapHook(unittest.TestCase):
             self.assertEqual(modules[0].caps(model), modules[1].caps(model), model)
 
     @unittest.skipUnless(os.path.exists(REPORTER), 'the reporter is not installed beside the hooks')
-    def test_the_dispatch_guards_copies_match_the_reporter(self):
-        dispatch = os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py')
-        with open(dispatch, encoding='utf-8') as f:
-            hook = f.read().splitlines()
+    def test_the_dispatch_and_kit_hooks_copies_match_the_reporter(self):
         with open(REPORTER, encoding='utf-8') as f:
             reporter = set(f.read().splitlines())
-        for name in ('START_SESSION', 'HANDOFF_MARKER'):
-            lines = [line for line in hook if line.startswith(f'{name} =')]
-            self.assertEqual(len(lines), 1, name)
-            self.assertIn(lines[0], reporter, name)
-        modules = [load(REPORTER), load(dispatch)]
-        for row in ({}, {'sessionId': 'abc'}, {'sessionId': 'other'}):
-            self.assertEqual(modules[0].own_row(row, '/p/abc.jsonl'), modules[1].own_row(row, '/p/abc.jsonl'), row)
-        for content in ('text', [{'text': 'a'}, {'type': 'image'}, 'b', {'text': 5}], None, 5):
-            self.assertEqual(modules[0].result_texts(content), modules[1].result_texts(content), content)
+        reporter_module = load(REPORTER)
+        for path, names in ((os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py'), ('START_SESSION', 'HANDOFF_MARKER')),
+                            (KIT_OFFER_HOOK, ('ASK_USER', 'WRAP_UP', 'HANDOFF_MARKER'))):
+            with open(path, encoding='utf-8') as f:
+                hook = f.read().splitlines()
+            for name in names:
+                lines = [line for line in hook if line.startswith(f'{name} =')]
+                self.assertEqual(len(lines), 1, (path, name))
+                self.assertIn(lines[0], reporter, (path, name))
+            module = load(path)
+            for row in ({}, {'sessionId': 'abc'}, {'sessionId': 'other'}):
+                self.assertEqual(reporter_module.own_row(row, '/p/abc.jsonl'), module.own_row(row, '/p/abc.jsonl'),
+                                 (path, row))
+            for content in ('text', [{'text': 'a'}, {'type': 'image'}, 'b', {'text': 5}], None, 5):
+                self.assertEqual(reporter_module.result_texts(content), module.result_texts(content), (path, content))
 
     @unittest.skipUnless(os.path.exists(REPORTER), 'the reporter is not installed beside the hooks')
     def test_the_msys_drive_copy_matches_the_reporter(self):
         with open(REPORTER, encoding='utf-8') as f:
             reporter = set(f.read().splitlines())
         for hook in (GUARD, os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py'),
-                     os.path.join(HOOKS_DIR, 'remind-context-cap.py')):
+                     os.path.join(HOOKS_DIR, 'remind-context-cap.py'), KIT_OFFER_HOOK):
             with open(hook, encoding='utf-8') as f:
                 lines = [line for line in f.read().splitlines() if line.startswith('MSYS_DRIVE = ')]
             self.assertEqual(len(lines), 1, hook)
             self.assertIn(lines[0], reporter, hook)
 
 
+    def test_the_kit_hooks_copies_match_the_other_hooks(self):
+        self.assertEqual(definition('first_user_row', KIT_OFFER_HOOK),
+                         definition('first_user_row', os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py')))
+        self.assertEqual(definition('offer_labels', KIT_OFFER_HOOK), definition('offer_labels', CONTEXT_CAP_HOOK))
+
     def test_the_native_drive_copies_match_the_commit_guard(self):
-        def native_drive(path):
-            with open(path, encoding='utf-8') as f:
-                found = re.search(r'\ndef native_drive\(path\):\n(?:    .*\n|\n(?=    ))*', f.read())
-            self.assertIsNotNone(found, path)
-            return found.group(0)
-        for hook in ('guard-agent-dispatch.py', 'remind-context-cap.py'):
-            self.assertEqual(native_drive(os.path.join(HOOKS_DIR, hook)), native_drive(GUARD), hook)
+        for hook in ('guard-agent-dispatch.py', 'remind-context-cap.py', 'remind-kit-offer.py'):
+            self.assertEqual(definition('native_drive', os.path.join(HOOKS_DIR, hook)),
+                             definition('native_drive', GUARD), hook)
 
 
 if __name__ == '__main__':

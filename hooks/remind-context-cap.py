@@ -110,14 +110,21 @@ def is_offer(block, own, ledgered):
         return True
     if block.get('name') == START_SESSION:
         return isinstance(inp.get('prompt'), str) and bool(HANDOFF_MARKER.match(inp['prompt']))
+    return any(OFFER_LABEL.search(label) for label in offer_labels(block))
+
+
+def offer_labels(block):
+    """The string labels of a wrap-up call's actions or an AskUserQuestion call's options; [] for any other block."""
+    inp = block.get('input')
+    if block.get('type') != 'tool_use' or not isinstance(inp, dict):
+        return []
     if block.get('name') == WRAP_UP:
         choices = inp.get('actions')
     elif block.get('name') == ASK_USER:
         choices = [o for q in inp.get('questions') or [] if isinstance(q, dict) for o in q.get('options') or []]
     else:
-        return False
-    return any(isinstance(c, dict) and isinstance(c.get('label'), str) and OFFER_LABEL.search(c['label'])
-               for c in choices or [])
+        return []
+    return [c['label'] for c in choices or [] if isinstance(c, dict) and isinstance(c.get('label'), str)]
 
 
 def latest_and_floor(path):

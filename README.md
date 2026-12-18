@@ -117,7 +117,7 @@ The all-model limit is watched too, on the same pace: at a projected all-model %
 
 ## How it's enforced
 
-<img src="brand/diagrams/what-is-checked.svg" alt="The configuration the harness checks (twelve custom agents, the dispatch hook, the startup hook and the context cap hook) and the instructions followed but not checked (the CLAUDE.md section) both shape every session and subagent.">
+<img src="brand/diagrams/what-is-checked.svg" alt="The configuration the harness checks (twelve custom agents, the dispatch hook, the startup hook, the context cap hook and the kit offer hook) and the instructions followed but not checked (the CLAUDE.md section) both shape every session and subagent.">
 
 | Piece | File | What it does |
 |---|---|---|
@@ -126,6 +126,7 @@ The all-model limit is watched too, on the same pace: at a projected all-model %
 | Startup hook | `hooks/session-start-superpowers.sh` | On `startup`, `clear` and `compact`, prints `using-superpowers`, `karpathy-guidelines` and the installed kits as `kit.py list` prints them. A missing file or a failing list is noted on stderr; the rest still loads. Combined output stays under the 10,000-character cap. |
 | Commit guard | `hooks/guard-main-commit.py` | Optional. Answers `ask` for a commit landing on `main` or `master`, `deny` in bypass mode. |
 | Context cap hook | `hooks/remind-context-cap.py` | `Stop`. Holds a turn that would end past the context cap (300K, or 500K on Fable) with no handoff offer made, once per turn end, and tells the session to offer the handoff with a `Hand off` button; from 450K (650K on Fable) it names compaction and a `Compact` button too. After an offer, the next hold waits until context has grown a further 50K; a compaction puts it back to the cap. If the hook fails or can't read the transcript, the turn ends. |
+| Kit offer hook | `hooks/remind-kit-offer.py` | `Stop`. Holds each turn's end, once a Small or Full path is named, when an installed kit is neither named nor declined under the project's `## Kits` and the session has neither offered it (`Use it`, `Not now`, `Never here`) nor written a `Kits:` line, and names those kits. One offer or line settles the session; a session started from a plan or a handoff is left alone. If the hook fails or can't read the transcript, the turn ends. |
 | `CLAUDE.md` section | `claude-md/agentic-workflow.md` | The rules above in 30 lines, installed between `<!-- agentic-workflow:start -->` and `<!-- agentic-workflow:end -->`. |
 | Failing-test check | `scripts/failing-test-check.py` | See above. |
 | Wave script | `scripts/wave.py` | `start` makes a worktree per task from the wave's base and keeps the linked folders out of git, `merge` merges the task branches in plan order and stops at the first conflict, `finish` removes the worktrees and branches once all are merged and clean, refusing otherwise. |
@@ -181,7 +182,7 @@ A skill or command the owner triggers is offered at a fixed moment, or never. Th
 agents/          twelve custom agents
 brand/           the mark, the README header, the diagrams' sources and renders, and the glyph outlines they're drawn with
 claude-md/       the CLAUDE.md section; kits.md: the kit rules, read on demand; plan-pairs.md: the plan pairs rules, read on demand; replay.md: the replay benchmark's rules, read on demand
-hooks/           dispatch hook, startup hook, commit guard, context cap hook
+hooks/           dispatch hook, startup hook, commit guard, context cap hook, kit offer hook
 scripts/         failing-test check, workflow report, wave.py, kit.py, replay.py
 skills/          session-cleanup: the /session-cleanup command;
                  workflow-dashboard: the /workflow-dashboard command
@@ -247,7 +248,7 @@ Hooks and agents load into running sessions within seconds, so install when no i
 /usr/bin/python3 -I install.py hooks
 ```
 
-The `hooks` step copies all four hooks, but it only adds the dispatch hook and the context cap hook to `~/.claude/settings.json`. To use the startup hook and the commit guard, copy their entries from `tests/settings-snippet.json` into `~/.claude/settings.json` yourself.
+The `hooks` step copies all five hooks, but it only adds the dispatch hook, the context cap hook and the kit offer hook to `~/.claude/settings.json`. To use the startup hook and the commit guard, copy their entries from `tests/settings-snippet.json` into `~/.claude/settings.json` yourself.
 
 Before you rely on the dispatch hook, replay past dispatches to see what it would have refused:
 

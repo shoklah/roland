@@ -5,8 +5,9 @@ step DH "Dispatch hook" "refuses model-less general-purpose," "refuses final-rev
 step SH "Startup hook" "loads using-superpowers," "karpathy-guidelines and the kit list" @0,19.4
 step CH "Context cap hook" "holds a turn ending past 300K" "(500K on Fable)" "with no handoff offer" @0,29.1
 step MD "CLAUDE.md section" "paths, stages, caps," "stop rule, run record" @35.25,0
-step W "Every session and subagent" @18.7,43
-group CFG "Configuration: checked by the harness" AG DH SH CH
+step KH "Kit offer hook" "holds a turn naming a Small or Full path" "with no kit offer or Kits: line" @0,38.8
+step W "Every session and subagent" @18.7,52.7
+group CFG "Configuration: checked by the harness" AG DH SH CH KH
 group INS "Instructions: followed, not checked" MD
 edge CFG W route=bl
 edge INS W route=br

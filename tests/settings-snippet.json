@@ -31,6 +31,11 @@
             "type": "command",
             "command": "/usr/bin/python3 -I \"$HOME/.claude/hooks/remind-context-cap.py\"",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I \"$HOME/.claude/hooks/remind-kit-offer.py\"",
+            "timeout": 10
           }
         ]
       }

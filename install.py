@@ -13,7 +13,7 @@ Usage: /usr/bin/python3 -I install.py {snapshot|agents|section|scripts|docs|skil
   docs       Copies claude-md/kits.md, claude-md/plan-pairs.md and claude-md/replay.md into ~/.claude/docs/.
   skills     Copies skills/<name>/SKILL.md into ~/.claude/skills/<name>/.
   hooks      Copies hooks/* into ~/.claude/hooks/ and the hook tests into ~/.claude/hooks/tests/,
-             then adds the Agent dispatch hook and the Stop context cap hook to ~/.claude/settings.json,
+             then adds the Agent dispatch hook and the two Stop hooks (context cap, kit offer) to ~/.claude/settings.json,
              each once. On Windows it also sets env.CLAUDE_CODE_USE_POWERSHELL_TOOL to "0" unless already set.
   rollback   Restores what the snapshot holds, removes settings.json or CLAUDE.md if the snapshot
              found none, and removes every file install copies that the snapshot doesn't hold.
@@ -61,8 +61,11 @@ DISPATCH_COMMAND = python_word() + ' -I "$HOME/.claude/hooks/guard-agent-dispatc
 DISPATCH_GROUP = {'matcher': 'Agent', 'hooks': [{'type': 'command', 'command': DISPATCH_COMMAND, 'timeout': 10}]}
 CONTEXT_CAP_COMMAND = python_word() + ' -I "$HOME/.claude/hooks/remind-context-cap.py"'
 CONTEXT_CAP_GROUP = {'hooks': [{'type': 'command', 'command': CONTEXT_CAP_COMMAND, 'timeout': 10}]}
+KIT_OFFER_COMMAND = python_word() + ' -I "$HOME/.claude/hooks/remind-kit-offer.py"'
+KIT_OFFER_GROUP = {'hooks': [{'type': 'command', 'command': KIT_OFFER_COMMAND, 'timeout': 10}]}
 HOOK_GROUPS = (('PreToolUse', 'guard-agent-dispatch.py', DISPATCH_GROUP),
-               ('Stop', 'remind-context-cap.py', CONTEXT_CAP_GROUP))
+               ('Stop', 'remind-context-cap.py', CONTEXT_CAP_GROUP),
+               ('Stop', 'remind-kit-offer.py', KIT_OFFER_GROUP))
 HOOK_TESTS = ['test_hooks.py', 'test_dispatch.py', 'settings-snippet.json']
 SNAPSHOT_MARK = 'snapshot.json'
 SNAPSHOT_ITEMS = ['settings.json', 'CLAUDE.md', 'hooks']

@@ -33,7 +33,7 @@ INSTALL = os.path.join(HERE, '..', 'install.py')
 PYTHON = sys.executable
 # Windows' CreateProcess looks in System32 before PATH, and System32's bash.exe is WSL's, not Git Bash.
 BASH = shutil.which('bash') if os.name == 'nt' else 'bash'
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'XDG_STATE_HOME'}
 
 
 # Copied from tests/test_report.py, since tests can't import each other: keep them the same.

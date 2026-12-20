@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
 INSTALL = os.path.join(ROOT, 'install.py')
 PYTHON = sys.executable
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'XDG_STATE_HOME'}
 TEMP_ROOT = os.path.realpath(tempfile.gettempdir())
 
 

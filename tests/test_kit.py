@@ -49,7 +49,7 @@ def can_symlink():
 SYMLINKS = can_symlink()
 
 # Copied from tests/test_failing_check.py, since tests can't import each other: keep them the same.
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'XDG_STATE_HOME'}
 
 
 class Kit(unittest.TestCase):

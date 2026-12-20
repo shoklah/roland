@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.join(HERE, '..', 'scripts') if os.path.isdir(os.path.join(HERE, '..', 'scripts')) else os.path.join(HERE, '..')
 SCRIPT = os.path.join(SCRIPTS_DIR, 'workflow-report.py')
 PYTHON = sys.executable
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'XDG_STATE_HOME'}
 NOW = '2026-11-07T12:00:00Z'  # a Saturday; its week started Sunday 2026-11-01 07:00 UTC
 OVER_CAP = {'input_tokens': 300_001, 'output_tokens': 1}  # the usage of one call past CONTEXT_CAP
 
@@ -5919,14 +5919,32 @@ class SkillsCheckExport(ReportBase):
 
     def test_skills_check_exports_the_result_with_the_lock_time(self):
         self.assertEqual(REPORTER.SKILL_KEYS, tuple(self.SKILL))
-        self.write('skills-check-last.json', {'time': '2026-11-06T12:00:00Z', 'skills': [self.SKILL, self.PLUGIN]})
+        # A key off SKILL_KEYS, in the result or the lock, never reaches --json.
+        self.write('skills-check-last.json', {'time': '2026-11-06T12:00:00Z',
+                                              'skills': [dict(self.SKILL, sourceUrl='/Users/me/repo'), self.PLUGIN]})
         self.write('skill-lock.json', {'version': 3, 'skills': {
-            'grill-me': {'source': 'owner/skills', 'updatedAt': '2026-06-01T18:58:42.411Z'},
+            'grill-me': {'source': 'owner/skills', 'sourceUrl': '/Users/me/repo',
+                         'updatedAt': '2026-06-01T18:58:42.411Z'},
             'helper': {'source': 'x/y', 'updatedAt': '2026-06-01T18:58:42.411Z'}}})
         check = self.check()
         self.assertEqual((check['last'], check['due']), ('2026-11-06T12:00:00Z', False))
         self.assertEqual(check['skills'], [dict(self.SKILL, lock_updated_at='2026-06-01T18:58:42Z'),
                                            dict(self.PLUGIN, lock_updated_at=None)])
+
+    def test_the_skill_lock_defaults_to_where_the_skills_command_keeps_it(self):
+        state = os.path.join(self.root, 'state')
+        os.makedirs(os.path.join(state, 'skills'))
+        self.write('skills-check-last.json', {'time': '2026-11-06T12:00:00Z', 'skills': [self.SKILL]})
+        self.write(os.path.join(state, 'skills', '.skill-lock.json'),
+                   {'version': 3, 'skills': {'grill-me': {'updatedAt': '2026-06-01T18:58:42.411Z'}}})
+        args = self.report_args('--json')
+        i = args.index('--skill-lock')
+        del args[i:i + 2]
+        p = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', timeout=60,
+                           env=dict(CLEAN_ENV, HOME=self.root, USERPROFILE=self.root, XDG_STATE_HOME=state))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, '')
+        self.assertEqual(json.loads(p.stdout)['skills_check']['skills'][0]['lock_updated_at'], '2026-06-01T18:58:42Z')
 
     def test_skills_check_cleans_bad_values(self):
         bad = dict(self.SKILL, kind='other', decision='maybe', source='/Users/me/.agents/skills/grill-me',

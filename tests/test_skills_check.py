@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The script sits in ../scripts in the repo and in .. once installed to ~/.claude/scripts/tests.
@@ -53,7 +54,7 @@ SYMLINKS = can_symlink()
 UNREADABLE = os.name != 'nt' and os.geteuid() != 0
 
 # Copied from tests/test_failing_check.py, since tests can't import each other: keep them the same.
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'XDG_STATE_HOME'}
 
 
 def ago(**delta):
@@ -73,8 +74,8 @@ class SkillsFixture(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def run_script(self, *args, stdin=None):
-        env = dict(CLEAN_ENV, HOME=self.root, USERPROFILE=self.root)
+    def run_script(self, *args, stdin=None, **env):
+        env = dict(CLEAN_ENV, HOME=self.root, USERPROFILE=self.root, **env)
         p = subprocess.run([PYTHON, '-I', SCRIPT, *args], cwd=self.root, capture_output=True,
                            input=None if stdin is None else stdin.encode('utf-8'), env=env, timeout=60)
         return p.returncode, p.stdout.decode('utf-8'), p.stderr.decode('utf-8')
@@ -160,10 +161,11 @@ class SkillsCheck(SkillsFixture):
 
     def test_a_search_takes_the_next_second_no_search_holds(self):
         start = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
-        held = [(start + datetime.timedelta(seconds=n)).strftime(FORMAT) for n in range(10)]
+        # an hour of held seconds, so a slow machine still reads its clock inside them
+        held = [(start + datetime.timedelta(seconds=n)).strftime(FORMAT) for n in range(3600)]
         self.write(self.searches, ''.join(json.dumps({'topic': 't', 'time': t}) + '\n' for t in held))
         out = self.ok('search-record', stdin=json.dumps({'topic': 'u'}))
-        self.assertEqual(out['time'], (start + datetime.timedelta(seconds=10)).strftime(FORMAT))
+        self.assertEqual(out['time'], (start + datetime.timedelta(seconds=3600)).strftime(FORMAT))
 
     def test_parallel_searches_get_distinct_times(self):
         env = dict(CLEAN_ENV, HOME=self.root, USERPROFILE=self.root)
@@ -383,6 +385,29 @@ class SkillsCheck(SkillsFixture):
         self.assert_restore_changed_nothing(*result, lock_before)
         self.assertEqual([n for n in os.listdir(self.skills) if n.startswith('.')], [])
 
+    def test_a_restore_that_cannot_move_the_skills_back_keeps_their_old_folders(self):
+        folder, lock_before = self.changed_since_backup()
+        script = load(SCRIPT)
+        rename = os.rename
+
+        def no_move_back(src, dst):  # the move-back takes each restored folder into the stage's new/ first
+            if os.path.basename(os.path.dirname(dst)) == 'new' and os.path.dirname(src) == self.skills:
+                raise PermissionError('held')
+            rename(src, dst)
+
+        with mock.patch.object(script.os, 'rename', no_move_back), \
+                mock.patch.object(script, 'write_atomic', side_effect=OSError('disk full')):
+            with self.assertRaises(script.Refused) as refused:
+                script.restore(self.lock, self.skills, folder, [])
+        found = re.search(r'their old folders are in (.+)$', str(refused.exception))
+        self.assertIsNotNone(found, str(refused.exception))
+        old = found.group(1)
+        self.assertEqual(sorted(os.listdir(old)), ['x', 'y'])
+        for name in ('x', 'y'):
+            self.assertEqual(self.read(os.path.join(old, name, 'SKILL.md')), 'changed %s\n' % name)
+        self.assertEqual(self.read(self.lock), lock_before)
+        self.assertFalse(os.path.lexists(self.lock + '.lock'))
+
     def test_restore_with_no_lock_refuses_and_writes_none(self):
         self.make_skills()
         folder = self.ok('backup', 'o/a')['folder']
@@ -416,6 +441,8 @@ class SkillsCheck(SkillsFixture):
     def test_restore_refuses_while_the_lock_mutex_is_held(self):
         folder, lock_before = self.changed_since_backup()
         self.write(self.lock + '.lock', '')
+        fresh = datetime.datetime.now().timestamp() + 3600  # stays held however slow the machine, never turning stale
+        os.utime(self.lock + '.lock', (fresh, fresh))
         rc, stdout, stderr = self.command('restore', folder)
         self.assertEqual(rc, 1, stdout + stderr)
         self.assertEqual(json.loads(stdout)['status'], 'refused')
@@ -445,7 +472,7 @@ class SkillsCheck(SkillsFixture):
         report = load(os.path.join(SCRIPTS_DIR, 'workflow-report.py'))
         wave = load(os.path.join(SCRIPTS_DIR, 'wave.py'))
         self.assertEqual(inspect.getsource(script.write_atomic), inspect.getsource(report.write_atomic))
-        for name in ('lock_exclusive', 'unlock'):
+        for name in ('lock_exclusive', 'unlock', 'default_lock'):
             with self.subTest(name):
                 self.assertEqual(inspect.getsource(getattr(script, name)), inspect.getsource(getattr(report, name)))
         for name in ('is_junction', 'is_link', 'remove_link'):
@@ -565,6 +592,20 @@ class ListAndCli(SkillsFixture):
                 with open(os.path.join(folder, name), 'rb') as f:
                     found[os.path.join(folder, name)] = f.read()
         return found
+
+    def test_the_lock_defaults_to_where_the_skills_command_keeps_it(self):
+        state = os.path.join(self.root, 'state')
+        xdg_lock = os.path.join(state, 'skills', '.skill-lock.json')
+        lock = json.dumps({'version': 3, 'skills': {'grill-me': self.entry(os.path.join(self.root, 'no repo'))}})
+        for label, xdg, path in (('XDG_STATE_HOME set', {'XDG_STATE_HOME': state}, xdg_lock),
+                                 ('XDG_STATE_HOME empty', {'XDG_STATE_HOME': ''}, self.lock),
+                                 ('XDG_STATE_HOME unset', {}, self.lock)):
+            with self.subTest(label):
+                self.write(path, lock)
+                rc, stdout, stderr = self.run_script('list', '--home', self.home, '--skills', self.skills, **xdg)
+                os.remove(path)
+                self.assertEqual(rc, 0, stdout + stderr)
+                self.assertEqual([s['name'] for s in json.loads(stdout)['skills']], ['grill-me'])
 
     def test_list_ignores_the_callers_git_variables(self):
         repo = self.make_upstream()

@@ -19,7 +19,7 @@ HOOK = os.path.join(HOOKS_DIR, 'guard-agent-dispatch.py')
 # The replay tool stays in the repo, so its tests are skipped once this file is installed.
 REPLAY = os.path.join(HERE, '..', 'tools', 'replay_dispatches.py')
 PYTHON = sys.executable
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'XDG_STATE_HOME'}
 
 DENY = [{'description': 'x'}, {'subagent_type': 'general-purpose', 'description': 'x'}]
 SILENT = [

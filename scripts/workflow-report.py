@@ -19,7 +19,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               origin/main (default ~/.claude/workflow-export.json)
   --replay    the replay benchmark's root; a main transcript whose working directory is under it is a replay
               session (default ~/.claude/workflow-replay)
-  --skill-lock  the skills lock file, whose updatedAt --json gives each lock skill (default ~/.agents/.skill-lock.json)
+  --skill-lock  the skills lock file, whose updatedAt --json gives each lock skill (default
+                $XDG_STATE_HOME/skills/.skill-lock.json when XDG_STATE_HOME is set, else ~/.agents/.skill-lock.json)
   --skills-check-last  the last skills check's result, as skills_check.py stamp writes it
               (default ~/.claude/skills-check-last.json)
   --skills-check-searches  the recorded skill searches and their decisions, one JSON object per line, as
@@ -425,7 +426,8 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-20', 'Skills check: /skills-check, its offer when due, and a search before every kit design',
             'claude-workflow#96'),
            ('2026-12-20', "A Full design takes the whole pipeline, and no skill removes an app session's worktree",
-            'claude-workflow#97'))
+            'claude-workflow#97'),
+           ('2026-12-20', 'A wave marker counts only as its own line under the task heading', 'claude-workflow#98'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -1315,6 +1317,15 @@ def skills_due(last_path, now):
     if when is None:
         return {'status': 'ok', 'due': True, 'last': None}
     return {'status': 'ok', 'due': now - when > datetime.timedelta(days=DUE_DAYS), 'last': last}
+
+
+# Copied from scripts/skills_check.py, since scripts can't import each other: keep them the same.
+def default_lock():
+    """The skills lock file where the skills command keeps it: under $XDG_STATE_HOME when set, else ~/.agents."""
+    state = os.environ.get('XDG_STATE_HOME')
+    if state:
+        return os.path.join(state, 'skills', '.skill-lock.json')
+    return os.path.join(os.path.expanduser('~'), '.agents', '.skill-lock.json')
 
 
 SKILL_KEYS = ('name', 'description', 'role', 'kind', 'source', 'version_before', 'version_after', 'upstream_changed',
@@ -4972,7 +4983,7 @@ def main():
     ap.add_argument('--export-stamp', default=os.path.expanduser('~/.claude/workflow-export.json'))
     ap.add_argument('--cache', default=os.path.expanduser('~/.claude/workflow-report-cache'))
     ap.add_argument('--replay', default=REPLAY_ROOT)
-    ap.add_argument('--skill-lock', default=os.path.expanduser('~/.agents/.skill-lock.json'))
+    ap.add_argument('--skill-lock', default=default_lock())
     ap.add_argument('--skills-check-last', default=os.path.expanduser('~/.claude/skills-check-last.json'))
     ap.add_argument('--skills-check-searches', default=os.path.expanduser('~/.claude/skills-check-searches.jsonl'))
     ap.add_argument('--kits', default=os.path.expanduser('~/.claude/kits'))

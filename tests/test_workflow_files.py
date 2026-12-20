@@ -16,7 +16,7 @@ AGENTS_DIR = os.path.join(ROOT, 'agents')
 REPORTER = os.path.join(ROOT, 'scripts', 'workflow-report.py')
 # Copied from tests/test_report.py, since tests can't import each other: keep them the same.
 PYTHON = sys.executable
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'XDG_STATE_HOME'}
 
 
 # Copied from tests/test_report.py, since tests can't import each other: keep them the same.
@@ -275,13 +275,13 @@ class AgentFiles(unittest.TestCase):
     def test_implementers_keep_conventions_in_the_report_on_a_wave_task(self):
         for name in ('implementer', 'implementer-copy', 'implementer-escalated'):
             _, body = frontmatter(read(os.path.join('agents', name + '.md')))
-            for must in ('**Wave:**', 'Conventions:', "don't edit"):
+            for must in ('**Wave:**', 'own section of the brief', 'right under the task heading', 'Conventions:', "don't edit"):
                 with self.subTest(agent=name, must=must):
                     self.assertIn(must, body)
 
     def test_task_reviewer_reviews_wave_tasks_and_merged_waves(self):
         _, body = frontmatter(read('agents/task-reviewer.md'))
-        for must in ('**Wave:**', 'Conventions:', 'merged wave', 'duplicate', 'fit together'):
+        for must in ('**Wave:**', 'own section of the brief', 'right under the task heading', 'Conventions:', 'merged wave', 'duplicate', 'fit together'):
             with self.subTest(must=must):
                 self.assertIn(must, body)
 

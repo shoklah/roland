@@ -106,11 +106,21 @@ def parse_args(argv):
             sub.add_argument('skill', nargs='*', help='the skills to put back (default: every one it holds)')
         sub.add_argument('--home', default=os.path.expanduser('~/.claude'),
                          help='the folder holding the files this script writes (default: ~/.claude)')
-        sub.add_argument('--lock', default=os.path.expanduser('~/.agents/.skill-lock.json'),
-                         help='the skills lock file (default: ~/.agents/.skill-lock.json)')
+        sub.add_argument('--lock', default=default_lock(),
+                         help='the skills lock file (default: $XDG_STATE_HOME/skills/.skill-lock.json when '
+                              'XDG_STATE_HOME is set, else ~/.agents/.skill-lock.json)')
         sub.add_argument('--skills', default=os.path.expanduser('~/.agents/skills'),
                          help='the folder holding the skills (default: ~/.agents/skills)')
     return parser.parse_args(argv)
+
+
+# getSkillLockPath in the pinned skills package's dist/_chunks/global.mjs: keep them the same.
+def default_lock():
+    """The skills lock file where the skills command keeps it: under $XDG_STATE_HOME when set, else ~/.agents."""
+    state = os.environ.get('XDG_STATE_HOME')
+    if state:
+        return os.path.join(state, 'skills', '.skill-lock.json')
+    return os.path.join(os.path.expanduser('~'), '.agents', '.skill-lock.json')
 
 
 def now_text():

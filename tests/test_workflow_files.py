@@ -295,9 +295,42 @@ class AgentFiles(unittest.TestCase):
         text = read('claude-md/agentic-workflow.md')
         for must in ('**Kits:**', '## Kits', '**Kit:**', '~/.claude/docs/kits.md',
                      'session-start hook', 'kit.py list', 'neither names nor declines', 'the list names a refused kit',
-                     '`- pages`'):
+                     '`- pages`', 'designs a kit or a stack'):
             self.assertIn(must, text)
         self.assertLessEqual(len(text.splitlines()), 30)
+
+    def test_section_offers_the_skills_check(self):
+        text = read('claude-md/agentic-workflow.md')
+        for must in ('`/skills-check`', 'started from a plan, a handoff or by another session'):
+            with self.subTest(must=must):
+                self.assertIn(must, text)
+        self.assertLessEqual(len(text.splitlines()), 30)
+
+    def test_skills_check_skill_holds_the_contract(self):
+        fields, body = frontmatter(read('skills/skills-check/SKILL.md'))
+        self.assertEqual(fields['name'], 'skills-check')
+        # A yes to its offer and a kit design run it through the Skill tool, so only its description keeps it from
+        # loading by itself.
+        self.assertNotIn('disable-model-invocation', fields)
+        self.assertIn('Runs only when the owner types', fields['description'])
+        self.assertFalse('pipe' in body or 'piping' in body, 'JSON goes to a command in a quoted heredoc')
+        command = '/usr/bin/python3 -I ~/.claude/scripts/skills_check.py '
+        for must in [command + sub for sub in ('list', 'diff', 'cli', 'backup', 'restore', 'stamp', 'search-record')] \
+                + ['never `npx`', 'skills update -g -y', 'skills find', 'npm i -g skills@1.11.0', 'skillOverrides',
+                   'find-skills', '`kit_design`', '`check`', '`owner`', '`adopted`', '`pointed_to`', '`left`',
+                   'Install nothing', 'version_before', 'version_after', 'upstream_changed', 'redirect', 'overlaps',
+                   'conflicts', 'role', 'install.py section', 'restore', 'hold until a redirect lands',
+                   'audit warning', 'skills add <owner/repo> --skill <name> -g -a claude-code -y',
+                   'skills remove <name> -g -y', 'shows or runs no `npx` command', '"skillOverrides": {"<name>": "off"}',
+                   '~/.claude/settings.json', 'acts on what the owner said yes to', 'bumps the pinned version',
+                   "in a quoted heredoc (`<<'EOF'`)"]:
+            with self.subTest(must=must):
+                self.assertIn(must, body)
+
+    def test_the_readmes_pin_the_skills_command(self):
+        for name in ('README.md',):
+            with self.subTest(readme=name):
+                self.assertIn('npm i -g skills@1.11.0', read(name))
 
     def test_kits_rules_hold_the_contract(self):
         text = read('claude-md/kits.md')
@@ -315,7 +348,9 @@ class AgentFiles(unittest.TestCase):
                      '<kit>: <line\'s name>', 'one `kit-reviewer` dispatch per task', '**Already served:**',
                      'no `{port}`', 'starts and stops nothing', 'before it dispatches the implementer',
                      'never marked into a wave', '`stages`', 'carries `kits`', 'the plan record on the Full path',
-                     'there is no dispatch', 'one server', '`Kits: none fit`', 'remind-kit-offer.py',):
+                     'there is no dispatch', 'one server', '`Kits: none fit`', 'remind-kit-offer.py',
+                     '**New kit:**', '/skills-check search <its area>', '**Prior art**', 'kit_search',
+                     '"not a new kit"', 'designs a kit or a stack'):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 

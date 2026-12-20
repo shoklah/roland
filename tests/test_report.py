@@ -6,6 +6,7 @@ import datetime
 import glob
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -186,7 +187,9 @@ msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 """
 
 
-class Report(unittest.TestCase):
+class ReportBase(unittest.TestCase):
+    """Report's fixtures, with no tests, for a class that should not run Report's tests again."""
+
     def setUp(self):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix='workflow report test '))
         self.projects = os.path.join(self.root, 'projects dir')
@@ -246,13 +249,16 @@ class Report(unittest.TestCase):
         return repo, change
 
     def report_args(self, *args):
-        # No test reads the real ~/.claude/agents, export stamp, cache, backfill, account labels or replay root; a
-        # test's own option comes later and wins.
+        # No test reads the real ~/.claude/agents, export stamp, cache, backfill, account labels, replay root, skills
+        # lock, skills check files or kits; a test's own option comes later and wins.
         return [PYTHON, '-I', SCRIPT, '--projects', self.projects, '--log', self.log, '--now', NOW,
                 '--agents', os.path.join(self.root, 'no agents'), '--export-stamp', os.path.join(self.root, 'no stamp'),
                 '--cache', os.path.join(self.root, 'cache'), '--backfill', self.backfill_path,
                 '--accounts', os.path.join(self.root, 'accounts.json'), '--replay', os.path.join(self.root, 'replay'),
-                *args]
+                '--skill-lock', os.path.join(self.root, 'skill-lock.json'),
+                '--skills-check-last', os.path.join(self.root, 'skills-check-last.json'),
+                '--skills-check-searches', os.path.join(self.root, 'skills-check-searches.jsonl'),
+                '--kits', os.path.join(self.root, 'no kits'), *args]
 
     def report_process(self, *args, env=CLEAN_ENV):
         return subprocess.run(self.report_args(*args), capture_output=True, text=True, encoding='utf-8', env=env,
@@ -329,6 +335,26 @@ class Report(unittest.TestCase):
     def by_account_file(self):
         return {os.path.basename(s['file']): s['accounts'] for s in self.json()['sessions']}
 
+    def stamp(self, text):
+        path = os.path.join(self.root, 'stamp.json')
+        with open(path, 'w') as f:
+            f.write(text)
+        return path
+
+    def calibrate(self, org=ORG_A, sid='calib'):
+        """Session sid on 2026-11-02, on the account of org: Fable rate 4.0, all-models Fable rate 8.0 and other rate
+        2.0, each fitting with error 0.0."""
+        self.session([cred(org, '2026-11-02T09:00:00.000Z'), *reading('r0', 0, 0, '2026-11-02T10:00:00.000Z'),
+                      asst('f1', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T10:30:00.000Z'),
+                      *reading('r1', 10, 5, '2026-11-02T11:00:00.000Z'),
+                      asst('o1', u=usage(None, 2_500_000, 0), ts='2026-11-02T11:30:00.000Z'),
+                      *reading('r2', 10, 10, '2026-11-02T12:00:00.000Z'),
+                      asst('f2', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T12:20:00.000Z'),
+                      asst('o2', u=usage(None, 2_500_000, 0), ts='2026-11-02T12:30:00.000Z'),
+                      *reading('r3', 20, 20, '2026-11-02T13:00:00.000Z')], project='proj', sid=sid)
+
+
+class Report(ReportBase):
     def test_json_a_units_accounts_follow_its_credential_rows(self):
         self.session([cred(ORG_A, '2026-11-05T09:00:00.000Z'), asst('m1', ts='2026-11-05T09:10:00.000Z'),
                       cred(ORG_B, '2026-11-05T09:20:00.000Z'), asst('m2', ts='2026-11-05T09:30:00.000Z')])
@@ -708,7 +734,7 @@ class Report(unittest.TestCase):
         self.assertLessEqual(set(run_record()), set(schema))
         self.assertEqual(sorted(set(schema) - set(run_record())),
                          ['archive', 'categories', 'category_list', 'goal', 'headline', 'kit_check_runs', 'kit_checks',
-                          'kits', 'offers', 'plan', 'plan_pair', 'schema', 'spec', 'started', 'steps', 'waves'])
+                          'kit_search', 'kits', 'offers', 'plan', 'plan_pair', 'schema', 'spec', 'started', 'steps', 'waves'])
 
     def test_schema_prints_with_stdin_closed(self):
         p = subprocess.run(['sh', '-c', '"$@" <&-', 'sh', *self.report_args('--schema')], capture_output=True,
@@ -749,7 +775,7 @@ class Report(unittest.TestCase):
     def test_schema_4_steps_carry_the_agent_id(self):
         out = self.run_report('--schema')
         schema = json.loads(out)
-        self.assertEqual(schema['schema'], 'int, record format: 11; a record without it is 1')
+        self.assertEqual(schema['schema'], 'int, record format: 12; a record without it is 1')
         self.assertIn('"agent_id"', schema['steps'])
         self.assertIn('every kind but simplify', schema['steps'])
 
@@ -952,12 +978,6 @@ class Report(unittest.TestCase):
         # the 2 other simplify warnings, then the 3 runs' "no session transcript found"
         self.assertEqual(brief[2], 'WARN: simplify did not run on one (2026-11-05) (+5 more, run --health)')
 
-    def stamp(self, text):
-        path = os.path.join(self.root, 'stamp.json')
-        with open(path, 'w') as f:
-            f.write(text)
-        return path
-
     def test_brief_notes_commits_since_the_last_export(self):
         repo, change = self.repo()
         exported = change('a.txt', 'one')
@@ -1007,7 +1027,7 @@ class Report(unittest.TestCase):
         data = self.json()
         self.assertEqual(data['version'], 1)
         self.assertEqual(sorted(data), ['accounts', 'categories', 'changes', 'generated', 'now', 'runs', 'sessions',
-                                        'since', 'stage_table', 'totals', 'version'])
+                                        'since', 'skills_check', 'stage_table', 'totals', 'version'])
         self.assertEqual(sorted(data['totals']),
                          ['advisor', 'context', 'context_caps', 'health', 'models', 'offers', 'run_time', 'scoreboard', 'skills',
                           'usage', 'weeks'])
@@ -1213,18 +1233,6 @@ class Report(unittest.TestCase):
         self.session([dict(asst('m3'), cwd='')], sid='sess-2')
         projects = {os.path.basename(s['file']): s['project'] for s in self.json()['sessions']}
         self.assertEqual(projects, {'sess-1.jsonl': '/home/dev/demo', 'sess-2.jsonl': None})
-
-    def calibrate(self, org=ORG_A, sid='calib'):
-        """Session sid on 2026-11-02, on the account of org: Fable rate 4.0, all-models Fable rate 8.0 and other rate
-        2.0, each fitting with error 0.0."""
-        self.session([cred(org, '2026-11-02T09:00:00.000Z'), *reading('r0', 0, 0, '2026-11-02T10:00:00.000Z'),
-                      asst('f1', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T10:30:00.000Z'),
-                      *reading('r1', 10, 5, '2026-11-02T11:00:00.000Z'),
-                      asst('o1', u=usage(None, 2_500_000, 0), ts='2026-11-02T11:30:00.000Z'),
-                      *reading('r2', 10, 10, '2026-11-02T12:00:00.000Z'),
-                      asst('f2', model='claude-fable-5-2', u=usage(None, 5_000_000, 0), ts='2026-11-02T12:20:00.000Z'),
-                      asst('o2', u=usage(None, 2_500_000, 0), ts='2026-11-02T12:30:00.000Z'),
-                      *reading('r3', 20, 20, '2026-11-02T13:00:00.000Z')], project='proj', sid=sid)
 
     def test_json_units_estimate_their_share_of_each_limit(self):
         self.calibrate()  # rates for week 2026-11-01: Fable 4.0, all-models 8.0 (Fable) and 2.0 (other)
@@ -1510,8 +1518,9 @@ AFTER_CUTOVER = {'date': '2026-11-11T00:00:00Z'}  # a run dated on PAIRS_FROM; t
 PAIR_NOW = ('--now', '2026-11-11T12:00:00Z')
 
 
-class HealthCheck(Report):
-    """--health reads transcripts: rows get increasing timestamps, and each run ends at its record-writing Bash row."""
+class HealthRows(ReportBase):
+    """--health reads transcripts: rows get increasing timestamps, and each run ends at its record-writing Bash row.
+    HealthCheck's fixtures, with no tests."""
 
     def setUp(self):
         super().setUp()
@@ -1603,6 +1612,8 @@ class HealthCheck(Report):
         rows = [self.startup(), self.simplify()] + self.pair(sid=sid)
         self.session([dict(row, timestamp=day + row['timestamp'][10:]) for row in rows], project='proj', sid=sid)
 
+
+class HealthCheck(HealthRows):
     def test_brief_no_longer_counts_pairs_now_the_measure_is_ruled(self):
         later = (datetime.date.fromisoformat(PAIRS_FROM) + datetime.timedelta(days=2)).isoformat()
         self.pair_session('one')
@@ -3680,7 +3691,7 @@ class HealthCheck(Report):
 
     def test_schema_prints_the_schema_11_fields(self):
         schema = json.loads(self.run_report('--schema'))
-        self.assertIn('record format: 11', schema['schema'])
+        self.assertIn('record format: 12', schema['schema'])
         for name in ('"kits"', '(schema 11)'):
             self.assertIn(name, schema['steps'])
         for name in ('"stages"', '"design"', '"checks"', '"review"', '(schema 11)'):
@@ -3990,7 +4001,7 @@ class HealthCheck(Report):
     def test_schema_prints_the_schema_10_fields(self):
         schema = json.loads(self.run_report('--schema'))
         self.assertIn('kit_check_runs', schema)
-        self.assertIn('record format: 11', schema['schema'])
+        self.assertIn('record format: 12', schema['schema'])
         for name in ('"implement"', '"rounds"', '"stop"', '"went"', '"decision"', '(schema 10)'):
             self.assertIn(name, schema['steps'])
 
@@ -5882,6 +5893,199 @@ class HealthCheck(Report):
             self.assertEqual(run.returncode, 0, err)
         with open(os.path.join(self.root, 'cache', 'state.json'), encoding='utf-8') as f:
             self.assertEqual(json.load(f)['sequence'], 2)
+
+
+class SkillsCheckExport(ReportBase):
+    SKILL = {'name': 'grill-me', 'description': 'Grills the owner on a plan.', 'role': 'design questions',
+             'kind': 'lock', 'source': 'owner/skills', 'version_before': 'aaa', 'version_after': 'bbb',
+             'upstream_changed': True, 'decision': 'updated', 'redirect': None,
+             'overlaps': [{'skill': 'brainstorming', 'reason': 'both ask questions'}],
+             'conflicts': [{'skill': 'other', 'reason': 'both claim design'}]}
+    PLUGIN = {'name': 'helper', 'description': 'Helps.', 'role': None, 'kind': 'plugin',
+              'source': 'helper@market', 'version_before': None, 'version_after': None, 'upstream_changed': None,
+              'decision': None, 'redirect': None, 'overlaps': [], 'conflicts': []}
+
+    def write(self, name, value):
+        with open(os.path.join(self.root, name), 'w', encoding='utf-8') as f:
+            f.write(value if isinstance(value, str) else json.dumps(value))
+
+    def check(self):
+        return self.json()['skills_check']
+
+    def test_skills_check_with_no_files(self):
+        data = self.json()
+        self.assertEqual(data['skills_check'], {'last': None, 'due': True, 'skills': [], 'searches': []})
+        self.assertNotIn('searches', data)
+
+    def test_skills_check_exports_the_result_with_the_lock_time(self):
+        self.assertEqual(REPORTER.SKILL_KEYS, tuple(self.SKILL))
+        self.write('skills-check-last.json', {'time': '2026-11-06T12:00:00Z', 'skills': [self.SKILL, self.PLUGIN]})
+        self.write('skill-lock.json', {'version': 3, 'skills': {
+            'grill-me': {'source': 'owner/skills', 'updatedAt': '2026-06-01T18:58:42.411Z'},
+            'helper': {'source': 'x/y', 'updatedAt': '2026-06-01T18:58:42.411Z'}}})
+        check = self.check()
+        self.assertEqual((check['last'], check['due']), ('2026-11-06T12:00:00Z', False))
+        self.assertEqual(check['skills'], [dict(self.SKILL, lock_updated_at='2026-06-01T18:58:42Z'),
+                                           dict(self.PLUGIN, lock_updated_at=None)])
+
+    def test_skills_check_cleans_bad_values(self):
+        bad = dict(self.SKILL, kind='other', decision='maybe', source='/Users/me/.agents/skills/grill-me',
+                   upstream_changed='yes', overlaps=[{'skill': 'a', 'reason': 'r'}, {'skill': 3}, 'b', {'reason': 'r'}],
+                   conflicts='none')
+        skills = [bad, {'description': 'no name'}, {'name': 4}, 'grill-me'] + [
+            dict(self.SKILL, name=name) for name in ('bare-date', 'not-string', 'no-time', 'offset', 'impossible')]
+        self.write('skills-check-last.json', {'time': '2026-11-01', 'skills': skills})
+        self.write('skill-lock.json', {'skills': {
+            'grill-me': {'updatedAt': '2026-06-01T18:58:42Z'}, 'bare-date': {'updatedAt': '2026-06-01'},
+            'not-string': {'updatedAt': 1780000000}, 'no-time': {'updatedAt': 'soon'},
+            'offset': {'updatedAt': '2026-06-01T20:58:42.5+02:00'},
+            'impossible': {'updatedAt': '2026-02-30T10:00:00Z'}}})
+        check = self.check()
+        self.assertEqual((check['last'], check['due']), (None, True))
+        self.assertEqual([s['name'] for s in check['skills']],
+                         ['grill-me', 'bare-date', 'not-string', 'no-time', 'offset', 'impossible'])
+        first = check['skills'][0]
+        self.assertEqual([first[k] for k in ('kind', 'decision', 'source', 'upstream_changed', 'conflicts')],
+                         [None, None, None, None, []])
+        self.assertEqual(first['overlaps'], [{'skill': 'a', 'reason': 'r'}])
+        # A skill whose kind is off its list is no lock skill, so it takes no lock time.
+        self.assertIsNone(first['lock_updated_at'])
+        self.assertEqual([s['lock_updated_at'] for s in check['skills'][1:]],
+                         [None, None, None, '2026-06-01T18:58:42Z', None])
+        # A time that fits the pattern but names no day reads as absent too.
+        self.write('skills-check-last.json', {'time': '2026-02-30T10:00:00Z', 'skills': []})
+        self.assertEqual((self.check()['last'], self.check()['due']), (None, True))
+        for text in ('[]', 'not json'):
+            with self.subTest(text=text):
+                self.write('skills-check-last.json', text)
+                self.assertEqual(self.check(), {'last': None, 'due': True, 'skills': None, 'searches': []})
+
+    def test_searches_take_each_matchs_latest_decision(self):
+        search = {'topic': 'seo', 'why': 'kit_design', 'time': '2026-11-05T10:00:00Z', 'matches': [
+            {'skill': 's', 'source': 'o/s', 'installs': 120, 'what': 'audits pages', 'overlaps': [], 'decision': None},
+            {'skill': 't', 'source': 'o/t', 'installs': True, 'what': 'writes copy',
+             'overlaps': [{'skill': 'u', 'reason': 'copy'}], 'decision': None}]}
+        lines = [search, 'not json', '[1]',
+                 {'search': search['time'], 'skill': 's', 'decision': 'pointed_to', 'time': '2026-11-05T11:00:00Z'},
+                 {'search': search['time'], 'skill': 's', 'decision': 'adopted', 'time': '2026-11-05T12:00:00Z'},
+                 {'why': 'owner', 'matches': [], 'time': '2026-11-05T13:00:00Z'},
+                 {'topic': 'odd', 'why': 'curious', 'time': '2026-11-05T14:00:00Z',
+                  'matches': [{'skill': 'v', 'decision': 'loved'}, {'source': 'no skill'}]}]
+        self.write_lines(os.path.join(self.root, 'skills-check-searches.jsonl'), lines)
+        searches = self.check()['searches']
+        self.assertEqual(searches, [
+            {'time': '2026-11-05T10:00:00Z', 'topic': 'seo', 'why': 'kit_design', 'matches': [
+                dict(search['matches'][0], decision='adopted'), dict(search['matches'][1], installs=None)]},
+            {'time': '2026-11-05T14:00:00Z', 'topic': 'odd', 'why': None, 'matches': [
+                {'skill': 'v', 'source': None, 'installs': None, 'what': None, 'overlaps': [], 'decision': None}]}])
+
+    def test_skills_check_is_whole_under_changed_since(self):
+        self.write('skills-check-last.json', {'time': '2026-11-06T12:00:00Z', 'skills': [self.SKILL]})
+        self.write_lines(os.path.join(self.root, 'skills-check-searches.jsonl'),
+                         [{'topic': 'seo', 'why': 'check', 'time': '2026-11-05T10:00:00Z', 'matches': []}])
+        self.assertEqual(self.json('--changed-since', '0')['skills_check'], self.check())
+
+    def test_due_days_match_the_script(self):
+        script = load(os.path.join(SCRIPTS_DIR, 'skills_check.py'))
+        self.assertEqual(REPORTER.DUE_DAYS, script.DUE_DAYS)
+        self.assertEqual(REPORTER.DUE_DAYS, 30)
+        self.assertEqual((REPORTER.SKILLS_TIME_FORMAT, REPORTER.SKILLS_TIME.pattern),
+                         (script.TIME_FORMAT, script.TIME.pattern))
+        renames = (('def due(', 'def skills_due('), ('def parse_time(', 'def skills_time('),
+                   ('parse_time(last)', 'skills_time(last)'), ('TIME_FORMAT', 'SKILLS_TIME_FORMAT'),
+                   ('TIME.match', 'SKILLS_TIME.match'))
+        for theirs, ours in ((script.due, REPORTER.skills_due), (script.parse_time, REPORTER.skills_time)):
+            source = inspect.getsource(theirs)
+            for old, new in renames:
+                source = source.replace(old, new)
+            self.assertEqual(source, inspect.getsource(ours))
+
+
+make_link = load(os.path.join(SCRIPTS_DIR, 'wave.py')).make_link
+
+
+class KitSearchHealth(HealthRows):
+    """A plan record in the kits repo, the project whose checkout holds an installed kit's folder, names the
+    /skills-check search its design ran as kit_search, from schema 12."""
+    STARTED = '2026-11-05T10:00:00Z'
+
+    def setUp(self):
+        super().setUp()
+        self.kits_repo = os.path.join(self.root, 'kits repo')
+        shutil.copytree(os.path.join(HERE, 'kits', 'standin'), os.path.join(self.kits_repo, 'standin'))
+        self.kits = os.path.join(self.root, 'kits')
+        os.makedirs(self.kits)
+        make_link(os.path.join(self.kits_repo, 'standin'), os.path.join(self.kits, 'standin'))
+
+    def plan_run(self, load=False, project=None, **over):
+        """A schema 12 plan record whose spec is in project, the kits repo by default (over replaces any record
+        field), written by a session that loads skills-check, at 10:00:02, when load is set."""
+        rows = [self.startup()] + ([self.loaded('skills-check')] if load else [])
+        self.session(rows + [self.record_write('', started=self.STARTED)], project='proj')
+        record = dict(plan_record(started=self.STARTED), schema=12,
+                      spec={'project': project or self.kits_repo, 'path': 'docs/x.md'})
+        record.update(over)
+        self.records([record])
+
+    def kit_search_lines(self):
+        return [line for line in self.health('--kits', self.kits) if 'kit_search' in line]
+
+    def test_a_kits_repo_plan_without_kit_search_warns(self):
+        self.plan_run()
+        self.assertEqual(self.kit_search_lines(),
+                         ['WARN: b (2026-11-05): plan record in the kits repo lacks kit_search'])
+
+    def test_no_warning_outside_the_kits_repo_or_before_schema_12(self):
+        for project, over in ((os.path.join(self.root, 'elsewhere'), {}), (self.kits, {}),
+                              (None, {'schema': 11})):
+            with self.subTest(project=project, over=over):
+                self.tearDown()
+                self.setUp()
+                self.plan_run(project=project, **over)
+                self.assertEqual(self.kit_search_lines(), [])
+
+    def test_not_a_new_kit_passes(self):
+        self.plan_run(kit_search='not a new kit')
+        self.assertEqual(self.kit_search_lines(), [])
+
+    def test_kit_search_needs_a_skills_check_load_at_or_before_it(self):
+        self.plan_run(load=True, kit_search='2026-11-05T10:00:02Z')
+        self.assertEqual(self.kit_search_lines(), [])
+        for load, value in ((True, '2026-11-05T10:00:01Z'), (False, '2026-11-05T10:00:02Z'), (True, 'soon')):
+            with self.subTest(load=load, value=value):
+                self.tearDown()
+                self.setUp()
+                self.plan_run(load=load, kit_search=value)
+                self.assertEqual(self.kit_search_lines(),
+                                 [f"WARN: b (2026-11-05): kit_search '{value}' has no skills-check load at or "
+                                  'before it'])
+
+    def test_a_predecessor_load_counts_only_up_to_its_handoff(self):
+        for before, expected in ((True, []), (False, ["WARN: b (2026-11-05): kit_search '2026-11-05T10:00:06Z' has "
+                                                       'no skills-check load at or before it'])):
+            with self.subTest(before=before):
+                self.tearDown()
+                self.setUp()
+                old = [self.startup()]
+                old += [self.loaded('skills-check')] + self.handoff() if before else self.handoff() + [
+                    self.loaded('skills-check')]
+                self.session(old, project='proj', sid='aaaa')
+                self.session([self.briefed(), self.record_write('', started=self.STARTED)], project='proj',
+                             sid='bbbb')
+                record = dict(plan_record(started=self.STARTED), schema=12, kit_search='2026-11-05T10:00:06Z',
+                              spec={'project': self.kits_repo, 'path': 'docs/x.md'})
+                self.records([record])
+                self.assertEqual(self.kit_search_lines(), expected)
+
+    def test_schema_prints_kit_search(self):
+        schema = json.loads(self.run_report('--schema'))
+        self.assertIn('record format: 12', schema['schema'])
+        self.assertIn('(schema 12)', schema['kit_search'])
+
+    def test_kit_folders_match_the_script(self):
+        script = load(os.path.join(SCRIPTS_DIR, 'skills_check.py'))
+        self.assertEqual(inspect.getsource(REPORTER.kit_folders),
+                         '@functools.lru_cache(maxsize=None)\n' + inspect.getsource(script.kit_folders))
 
 
 class WindowsPaths(unittest.TestCase):

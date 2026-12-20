@@ -3,6 +3,7 @@
 
 Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--agents DIR] [--export-stamp FILE]
                           [--cache DIR] [--no-cache] [--backfill FILE] [--accounts FILE] [--replay DIR]
+                          [--skill-lock FILE] [--skills-check-last FILE] [--skills-check-searches FILE] [--kits DIR]
                           [--brief | --health | --schema | --json | --goals | --html [FILE]]
                           [--changed-since CURSOR] [--now ISO]
 
@@ -18,6 +19,13 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               origin/main (default ~/.claude/workflow-export.json)
   --replay    the replay benchmark's root; a main transcript whose working directory is under it is a replay
               session (default ~/.claude/workflow-replay)
+  --skill-lock  the skills lock file, whose updatedAt --json gives each lock skill (default ~/.agents/.skill-lock.json)
+  --skills-check-last  the last skills check's result, as skills_check.py stamp writes it
+              (default ~/.claude/skills-check-last.json)
+  --skills-check-searches  the recorded skill searches and their decisions, one JSON object per line, as
+              skills_check.py search-record appends them (default ~/.claude/skills-check-searches.jsonl)
+  --kits      the installed kits, reached through kit.py, whose folders tell --health the kits repo
+              (default ~/.claude/kits)
   --cache     the parse cache and the export state (default ~/.claude/workflow-report-cache); files are written
               atomically and hold personal data
   --no-cache  read and write no cache; the output is the same
@@ -43,12 +51,14 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               strengths and their number against its report's count line, for schema 8 records a missing
               headline, goal or (plan and Full) spec, or a goal that is not one slug (goal_not_slug), for
               schema 9 plan records with a plan pair its built level, a plan per level and each plan step's
-              plan_effort (plan_pair_incomplete), for schema 10 records the
-              implement steps against the launched implementers, warning on each untied one like other steps, and
-              for a run whose stage was read on or after the stages by pace day it warns on a main session on
-              Fable where its stage calls for Opus (stage_model_differs), and on a pinned agent's dispatch launched
-              after the lean agent start day a start over START_CAP tokens (agent_start_heavy) or, for an agent of
-              RULES_READERS, no CLAUDE.md read (project_rules_unread);
+              plan_effort (plan_pair_incomplete), for schema 10 records the implement steps against the launched
+              implementers, warning on each untied one like other steps, for schema 12 plan records whose spec
+              project is the kits repo (its checkout holds a --kits kit's folder) a missing kit_search
+              (kit_search_missing) or one, other than "not a new kit", with no skills-check load at or before its
+              time (kit_search_unloaded), and for a run whose stage was read on or after the stages by pace day it
+              warns on a main session on Fable where its stage calls for Opus (stage_model_differs), and on a pinned
+              agent's dispatch launched after the lean agent start day a start over START_CAP tokens
+              (agent_start_heavy) or, for an agent of RULES_READERS, no CLAUDE.md read (project_rules_unread);
               then information lines: the "fixed, not proportionate" counts, archives missing or with another
               Started: time, the runs whose git evidence is unavailable, and over this week's main transcripts the
               inline sweeps and those that went 50 or more calls past the context cap with no handoff
@@ -57,9 +67,15 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               bumps it), "generated", "since", "now", "categories" (the finding category list, with its version,
               tie-break rule, validity definitions and areas), "stage_table" (the main session's recommended model and
               effort, by path and stage), "changes" (the workflow's major changes, each with the day it was installed,
-              its title and its PR), "accounts" (each account any transcript row belongs to, oldest first: its
-              key, label, newest reading's plan name, whether that reading has a Fable limit, null with no reading,
-              and its first and last row times), "runs" (each record in range as written, its headline, spec,
+              its title and its PR), "skills_check" (the last skills check, read from files only: "last", its
+              time, null when no check ran or its time is no %Y-%m-%dT%H:%M:%SZ time, "due", as skills_check.py due
+              says, "skills", each skill it reviewed with the lock's updatedAt as lock_updated_at (null for one not
+              a lock skill), [] with no result file and null for one that is not a JSON object, and "searches", every
+              recorded search, oldest first, each match with its latest decision; every time is UTC ending Z, and
+              a malformed value reads as null, [] for a list, an entry with no name dropped),
+              "accounts" (each account any transcript row belongs to, oldest first: its key, label, newest reading's
+              plan name, whether that reading has a Fable limit, null with no reading, and its first and last row
+              times), "runs" (each record in range as written, its headline, spec,
               goal and kit_check_runs, its window and what the window,
               over a handed-off run's whole chain of transcripts, shows: dispatches, skills, refusals, models, tokens
               and cost, advisor, its spend by phase, its main calls' context (with context.handoff_to, the key of the
@@ -224,7 +240,7 @@ def category_list():
             'areas': [{'area': area, 'steps': list(kinds), 'list': CATEGORIES[key]} for area, kinds, key in AREAS]}
 
 SCHEMA = {
-    'schema': 'int, record format: 11; a record without it is 1',
+    'schema': 'int, record format: 12; a record without it is 1',
     'date': 'ISO 8601 time the run finished',
     'started': 'ISO 8601 time the session named the run\'s path and stage, in its first message',
     'project': 'absolute path of the project',
@@ -242,6 +258,9 @@ SCHEMA = {
     'spec': '{"project": absolute path of the spec\'s own project, its main checkout, "path": the spec\'s path under '
             'that project\'s root}, on plan records and Full runs; absent on a Small run with no spec (schema 8)',
     'goal': 'the goal\'s name, one slug of letters, digits, _ and -, or null for none; never left out (schema 8)',
+    'kit_search': 'on a plan record whose spec.project is the kits repo (the project whose checkout holds an installed '
+                  'kit\'s folder), the time of the /skills-check search the design ran, as skills_check.py '
+                  'search-record printed it, or "not a new kit" for a design that adds no kit or stack (schema 12)',
     'archive': 'path of the run\'s ledger in the archive, or absent',
     'risk_area': 'bool',
     'stage': 'Fable stage: "1", "2", "3" or "out"',
@@ -402,7 +421,9 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-07', "Simplify's agents start lean", 'claude-workflow#90'),
            ('2026-12-11', 'Kits: design kits, several kits on one task, shared page lines, sites already served',
             'claude-workflow#91'),
-           ('2026-12-18', "The kit offer is checked at the turn's end", 'claude-workflow#93'))
+           ('2026-12-18', "The kit offer is checked at the turn's end", 'claude-workflow#93'),
+           ('2026-12-20', 'Skills check: /skills-check, its offer when due, and a search before every kit design',
+            'claude-workflow#96'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -638,6 +659,7 @@ JSON_VERSION = 1
 CACHE_VERSION = 23
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
+KITS_DIR = None  # the installed kits' folder; main sets it from --kits
 # Copied from scripts/replay.py's --root default, since scripts can't import each other: keep them the same.
 REPLAY_ROOT = os.path.expanduser('~/.claude/workflow-replay')  # the replay benchmark's root; main sets it from --replay
 GRIDS = {}  # account key -> (timestamps, minute resets) of its readings whose reset parses; report_data sets it first
@@ -1263,6 +1285,120 @@ def read_labels(path):
     return {org: label for org, label in data.items() if isinstance(label, str) and org and label}, True
 
 
+# Copied from scripts/skills_check.py (TIME_FORMAT and TIME as SKILLS_TIME_FORMAT and SKILLS_TIME, parse_time as
+# skills_time, due as skills_due), since scripts can't import each other: keep them the same.
+DUE_DAYS = 30
+SKILLS_TIME_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
+SKILLS_TIME = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+
+
+def skills_time(text):
+    """A %Y-%m-%dT%H:%M:%SZ text as an aware UTC datetime, or None for anything else."""
+    if not isinstance(text, str) or not SKILLS_TIME.match(text):
+        return None
+    try:
+        return datetime.datetime.strptime(text, SKILLS_TIME_FORMAT).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def skills_due(last_path, now):
+    try:
+        with open(last_path, encoding='utf-8') as f:
+            result = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        result = None
+    last = result.get('time') if isinstance(result, dict) else None
+    when = skills_time(last)
+    if when is None:
+        return {'status': 'ok', 'due': True, 'last': None}
+    return {'status': 'ok', 'due': now - when > datetime.timedelta(days=DUE_DAYS), 'last': last}
+
+
+SKILL_KEYS = ('name', 'description', 'role', 'kind', 'source', 'version_before', 'version_after', 'upstream_changed',
+              'decision', 'redirect', 'overlaps', 'conflicts')
+SKILL_KINDS = ('lock', 'plugin', 'local', 'builtin')
+SKILL_DECISIONS = ('updated', 'held', 'turned_off')
+SEARCH_WHYS = ('kit_design', 'check', 'owner')
+MATCH_DECISIONS = ('adopted', 'pointed_to', 'left')
+ZONED_TIME = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)$')
+
+
+def one_of(value, allowed):
+    return value if value in allowed else None
+
+
+def skill_source(value):
+    """A source as an owner/repo or <plugin>@<marketplace> text, None for anything else, a filesystem path included."""
+    return value if isinstance(value, str) and not value.startswith(('/', '\\', '~')) and not os.path.isabs(value) \
+        else None
+
+
+def skill_overlaps(obj, key):
+    """The {'skill', 'reason'} entries of obj's list of overlaps or conflicts under key, one without a string skill
+    dropped."""
+    return [{'skill': o['skill'], 'reason': field(o, 'reason', str, None)} for o in field(obj, key, list, [])
+            if isinstance(o, dict) and isinstance(o.get('skill'), str)]
+
+
+def zoned_utc(value):
+    """An ISO 8601 time with its zone as %Y-%m-%dT%H:%M:%SZ in UTC, to the second, or None for anything else."""
+    m = ZONED_TIME.match(value) if isinstance(value, str) else None
+    t = parse_time(m[1] + m[2]) if m else None
+    return t.strftime(SKILLS_TIME_FORMAT) if t else None
+
+
+def search_facts(path):
+    """Each recorded search in the searches file at path, oldest first, as {'time', 'topic', 'why', 'matches'}, each
+    match {'skill', 'source', 'installs', 'what', 'overlaps', 'decision'} with its latest decision line's decision; a
+    search with no string topic or a match with no string skill is dropped, and a malformed value reads as absent."""
+    searches, decisions = [], {}
+    for row in read_jsonl(path, {'skipped': 0}):
+        if 'search' in row:
+            if isinstance(row['search'], str) and isinstance(row.get('skill'), str):
+                decisions[(row['search'], row['skill'])] = one_of(row.get('decision'), MATCH_DECISIONS)
+        elif isinstance(row.get('topic'), str):
+            searches.append(row)
+    out = []
+    for row in searches:
+        at = row.get('time') if skills_time(row.get('time')) else None
+        matches = [{'skill': m['skill'], 'source': skill_source(m.get('source')),
+                    'installs': m['installs'] if is_num(m.get('installs')) else None,
+                    'what': field(m, 'what', str, None), 'overlaps': skill_overlaps(m, 'overlaps'),
+                    'decision': decisions.get((at, m['skill']), one_of(m.get('decision'), MATCH_DECISIONS))}
+                   for m in field(row, 'matches', list, []) if isinstance(m, dict) and isinstance(m.get('skill'), str)]
+        out.append({'time': at, 'topic': row['topic'], 'why': one_of(row.get('why'), SEARCH_WHYS), 'matches': matches})
+    return out
+
+
+def skills_check_facts(files, now):
+    """The last skills check from the files at files['lock'], ['last'] and ['searches']: {'last', 'due', 'skills',
+    'searches'}, last and due as skills_due gives them, skills each result entry with a string name cleaned to
+    SKILL_KEYS plus its lock entry's updatedAt as lock_updated_at (a lock skill's only), [] with no result file and
+    None for one that is not a readable object."""
+    result = load_json_dict(files['last'])
+    due = skills_due(files['last'], now)
+    lock = field(read_json_dict(files['lock']), 'skills', dict, {})
+    skills = None if result is None and os.path.exists(files['last']) else []
+    for entry in field(result or {}, 'skills', list, []):
+        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
+            continue
+        kind = one_of(entry.get('kind'), SKILL_KINDS)
+        locked = lock.get(entry['name']) if kind == 'lock' else None
+        skills.append({'name': entry['name'], 'description': field(entry, 'description', str, None),
+                       'role': field(entry, 'role', str, None), 'kind': kind,
+                       'source': skill_source(entry.get('source')),
+                       'version_before': field(entry, 'version_before', str, None),
+                       'version_after': field(entry, 'version_after', str, None),
+                       'upstream_changed': field(entry, 'upstream_changed', bool, None),
+                       'decision': one_of(entry.get('decision'), SKILL_DECISIONS),
+                       'redirect': field(entry, 'redirect', str, None),
+                       'overlaps': skill_overlaps(entry, 'overlaps'),
+                       'conflicts': skill_overlaps(entry, 'conflicts'),
+                       'lock_updated_at': zoned_utc(locked.get('updatedAt')) if isinstance(locked, dict) else None})
+    return {'last': due['last'], 'due': due['due'], 'skills': skills, 'searches': search_facts(files['searches'])}
+
+
 def account_facts(paths, now, labels, since=None):
     """{'key', 'label', 'plan', 'fable_limit', 'first', 'last'} of each account a row of the transcripts paths in
     since..now belongs to, a credential_org row included, ordered by its first row: its plan and whether it has a
@@ -1783,6 +1919,7 @@ def read_runs(log, stats, backfill):
         spec = field(rec, 'spec', dict, {})
         rec['spec'] = ({'project': spec['project'], 'path': spec['path']}
                        if all(isinstance(spec.get(k), str) and spec[k] for k in ('project', 'path')) else None)
+        rec['kit_search'] = field(rec, 'kit_search', str, None)
         runs.append(rec)
     return runs
 
@@ -3393,6 +3530,50 @@ def plan_pair_problems(run):
     return [problem('plan_pair_incomplete', 'plan pair lacks ' + ', '.join(gaps))] if gaps else []
 
 
+# Copied from scripts/skills_check.py, since scripts can't import each other, and cached: keep them the same.
+@functools.lru_cache(maxsize=None)
+def kit_folders(kits):
+    """The folder of every kit `kit.py list` lists under kits, as `kit.py show` gives it, links resolved; [] when a
+    call fails."""
+    kit_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kit.py')
+
+    def kit(*args):
+        p = subprocess.run([sys.executable, '-I', kit_py, *args, '--kits', kits], capture_output=True, text=True,
+                           encoding='utf-8', timeout=60)
+        if p.returncode != 0:
+            raise ValueError(p.stdout + p.stderr)
+        return json.loads(p.stdout)
+
+    try:
+        return [os.path.realpath(kit('show', listed['name'])['folder']) for listed in kit('list')['kits']]
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
+        return []
+
+
+def in_kits_repo(run):
+    """Whether the run's spec project is the kits repo: its checkout holds an installed kit's folder."""
+    project = norm_path(run['spec']['project']) + '/'
+    return any(norm_path(folder).startswith(project) for folder in kit_folders(KITS_DIR))
+
+
+def kit_search_problems(run, span):
+    """A schema 12 plan record's warning when its spec is in the kits repo and it lacks kit_search, or names a time no
+    skills-check load in span's chain, each transcript read up to its own end, came at or before (a value that is no
+    time included); "not a new kit" passes."""
+    if run['schema'] < 12 or field(run, 'path', str, None) != 'plan' or run['spec'] is None or not in_kits_repo(run):
+        return []
+    value = run['kit_search']
+    if value is None:
+        return [problem('kit_search_missing', 'plan record in the kits repo lacks kit_search')]
+    if value == 'not a new kit' or not span:
+        return []
+    t = parse_time(value)
+    if t is not None and any(kind == 'skill' and name == 'skills-check' and in_window(ts, None, stamp(t))
+                             for ts, kind, name in span_events(span[0], None, span[2])[0]):
+        return []
+    return [problem('kit_search_unloaded', f'kit_search {value!r} has no skills-check load at or before it')]
+
+
 def health(projects_root, runs, now, records, pins, spans):
     """Warnings for the problems the transcripts and git show in each run, for this week's sessions with no run
     record and for this week's plan reviews with no plan simplify, then the information lines, then each run's own
@@ -3407,6 +3588,7 @@ def health(projects_root, runs, now, records, pins, spans):
         problems += missing_facts(r)
         problems += goal_problems(r)
         problems += plan_pair_problems(r)
+        problems += kit_search_problems(r, span)
         finals = [d['report'] for d in span_dispatches(*span)
                   if d['report'] is not None and d['kind'] == 'final_review' and not d['pair']] if span else []
         git_problems, usable = check_git(r, finals[-1] if finals else '')
@@ -4273,13 +4455,14 @@ def every_transcript(projects_root):
     return [q for p in main_transcripts(projects_root) for q in [p, *subagent_transcripts(p)]]
 
 
-def report_data(projects_root, records, runs, spans, pins, now, since, labels_path):
+def report_data(projects_root, records, runs, spans, pins, now, since, labels_path, skill_files):
     """The report's facts and totals, as the dict --json prints; records is the whole run log and spans its
     run_spans. Each transcript row belongs to one unit, the run whose window ends first among those holding it, else
     its transcript's session, and each total is a sum over the units. The models with no price are known once the
     units are read, so their warnings join the health warnings last, after the account label ones. It sets GRIDS,
     then RATES and NO_FABLE, first, from the account-wide calibration of every transcript, whatever since says, and lists every
-    transcript's accounts with their labels from the file at labels_path."""
+    transcript's accounts with their labels from the file at labels_path, and the last skills check from the files
+    skill_files names."""
     global GRIDS, RATES, NO_FABLE
     paths = every_transcript(projects_root)
     readings = usage_readings(paths, now)
@@ -4439,6 +4622,7 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
         'categories': category_list(),
         'stage_table': RECOMMENDED,
         'changes': [{'date': date, 'title': title, 'ref': ref} for date, title, ref in CHANGES],
+        'skills_check': skills_check_facts(skill_files, now),
         'accounts': accounts,
         'runs': entries,
         'sessions': sessions,
@@ -4770,7 +4954,7 @@ def render_html(data):
 
 
 def main():
-    global CACHE_DIR, REPLAY_ROOT
+    global CACHE_DIR, KITS_DIR, REPLAY_ROOT
     if sys.stdin: sys.stdin.reconfigure(encoding='utf-8', errors=sys.stdin.errors)  # None when closed
     if sys.stdout: sys.stdout.reconfigure(encoding='utf-8', errors=sys.stdout.errors)  # None when closed
     if sys.stderr: sys.stderr.reconfigure(encoding='utf-8', errors=sys.stderr.errors)  # None when closed
@@ -4786,6 +4970,10 @@ def main():
     ap.add_argument('--export-stamp', default=os.path.expanduser('~/.claude/workflow-export.json'))
     ap.add_argument('--cache', default=os.path.expanduser('~/.claude/workflow-report-cache'))
     ap.add_argument('--replay', default=REPLAY_ROOT)
+    ap.add_argument('--skill-lock', default=os.path.expanduser('~/.agents/.skill-lock.json'))
+    ap.add_argument('--skills-check-last', default=os.path.expanduser('~/.claude/skills-check-last.json'))
+    ap.add_argument('--skills-check-searches', default=os.path.expanduser('~/.claude/skills-check-searches.jsonl'))
+    ap.add_argument('--kits', default=os.path.expanduser('~/.claude/kits'))
     ap.add_argument('--no-cache', action='store_true')
     ap.add_argument('--changed-since', metavar='CURSOR')
     mode = ap.add_mutually_exclusive_group()
@@ -4798,6 +4986,7 @@ def main():
                       const=os.path.expanduser('~/.claude/workflow-dashboard.html'))
     args = ap.parse_args()
     CACHE_DIR = None if args.no_cache else args.cache
+    KITS_DIR = args.kits
     REPLAY_ROOT = os.path.abspath(os.path.expanduser(args.replay))  # as replay.py makes it
     if args.changed_since is not None:
         if not args.json:
@@ -4842,7 +5031,9 @@ def main():
         print('\n'.join((texts(warns) or ['Health: no problems']) + info))
         return 0
     if args.json or args.html:
-        data = report_data(args.projects, records, runs, spans, pins, now, since, args.accounts)
+        data = report_data(args.projects, records, runs, spans, pins, now, since, args.accounts,
+                           {'lock': args.skill_lock, 'last': args.skills_check_last,
+                            'searches': args.skills_check_searches})
         if args.json:
             try:
                 if args.changed_since is not None:

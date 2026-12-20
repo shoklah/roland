@@ -40,8 +40,8 @@ WINDOWS_ENV = {'env': {INSTALLER.POWERSHELL_TOOL: '0'}} if INSTALLER.WINDOWS els
 AGENTS = ['final-reviewer.md', 'fix-checker.md', 'implementer-copy.md', 'implementer-escalated.md',
           'implementer.md', 'kit-reviewer.md', 'plan-reviewer.md', 'plan-simplifier.md', 'plan-writer.md', 'simplifier.md',
           'sweeper.md', 'task-reviewer.md']
-SCRIPTS = ['failing-test-check.py', 'kit.py', 'replay.py', 'wave.py', 'workflow-report.py']
-SKILLS = ['session-cleanup', 'workflow-dashboard']
+SCRIPTS = ['failing-test-check.py', 'kit.py', 'replay.py', 'skills_check.py', 'wave.py', 'workflow-report.py']
+SKILLS = ['session-cleanup', 'skills-check', 'workflow-dashboard']
 HOOK_FILES = ['guard-agent-dispatch.py', 'guard-main-commit.py', 'remind-context-cap.py', 'remind-kit-offer.py',
               'session-start-superpowers.sh']
 HOOK_TESTS = ['settings-snippet.json', 'test_dispatch.py', 'test_hooks.py']

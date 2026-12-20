@@ -2,6 +2,7 @@
 
 Run with: /usr/bin/python3 -I test_hooks.py
 """
+import datetime
 import importlib.util
 import json
 import os
@@ -25,6 +26,9 @@ KIT_SCRIPT = os.path.join(HERE, '..', 'scripts', 'kit.py')
 STANDIN_KIT = os.path.join(HERE, 'kits', 'standin')
 KIT_TESTS = unittest.skipUnless(os.path.exists(KIT_SCRIPT) and os.path.isdir(STANDIN_KIT),
                                 'kit.py and the stand-in kit are not installed beside the hooks')
+SKILLS_CHECK_SCRIPT = os.path.join(HERE, '..', 'scripts', 'skills_check.py')
+SKILLS_CHECK_TESTS = unittest.skipUnless(os.path.exists(SKILLS_CHECK_SCRIPT),
+                                         'skills_check.py is not installed beside the hooks')
 INSTALL = os.path.join(HERE, '..', 'install.py')
 PYTHON = sys.executable
 # Windows' CreateProcess looks in System32 before PATH, and System32's bash.exe is WSL's, not Git Bash.
@@ -655,13 +659,14 @@ class LeavesEverythingElseAlone(RepoFixture):
                 self.assertIsNone(self.decision(command, cwd='main'))
 
 
-def install_kit_script(home, body=None):
-    """Puts kit.py, or a script holding BODY, where the hooks look for it under HOME."""
-    os.makedirs(f'{home}/.claude/scripts')
+def install_script(home, source, body=None):
+    """Puts the script SOURCE, or a script holding BODY under its name, where the hooks look for it under HOME."""
+    os.makedirs(f'{home}/.claude/scripts', exist_ok=True)
+    target = f'{home}/.claude/scripts/{os.path.basename(source)}'
     if body is None:
-        shutil.copy(KIT_SCRIPT, f'{home}/.claude/scripts/kit.py')
+        shutil.copy(source, target)
     else:
-        with open(f'{home}/.claude/scripts/kit.py', 'w') as f:
+        with open(target, 'w', encoding='utf-8') as f:
             f.write(body)
 
 
@@ -699,8 +704,8 @@ class SessionStart(unittest.TestCase):
             f.write(body)
         return target
 
-    def run_hook(self, home):
-        return subprocess.run(['sh', self.hook], input='{"hook_event_name":"SessionStart","source":"startup"}',
+    def run_hook(self, home, source='startup'):
+        return subprocess.run(['sh', self.hook], input=json.dumps({'hook_event_name': 'SessionStart', 'source': source}),
                               capture_output=True, text=True, encoding='utf-8', timeout=10,
                               env=dict(CLEAN_ENV, HOME=home, USERPROFILE=home))
 
@@ -740,7 +745,7 @@ class SessionStart(unittest.TestCase):
     def test_prints_the_kit_list_after_the_guidelines(self):
         self.install_linked_skill('FIXTURE RULE BODY\n')
         self.install_guidelines('FIXTURE GUIDELINE BODY\n')
-        install_kit_script(self.home)
+        install_script(self.home, KIT_SCRIPT)
         install_kit(self.home)
         p = self.run_hook(self.home)
         self.assertLess(p.stdout.index('FIXTURE GUIDELINE BODY'), p.stdout.index('<kits-session-start>'))
@@ -756,14 +761,14 @@ class SessionStart(unittest.TestCase):
     @KIT_TESTS
     def test_no_kit_still_prints_an_empty_list(self):
         # A session with no block runs kit.py list itself, so an empty list is printed, not left out.
-        install_kit_script(self.home)
+        install_script(self.home, KIT_SCRIPT)
         p = self.run_hook(self.home)
         self.assertEqual(json.loads(self.kit_block(p.stdout)[1]), {'status': 'ok', 'kits': [], 'refused': []})
         self.assertNotIn('kit.py', p.stderr)
 
     @KIT_TESTS
     def test_a_refused_kit_reaches_the_block(self):
-        install_kit_script(self.home)
+        install_script(self.home, KIT_SCRIPT)
         install_kit(self.home, format=2)
         listed = json.loads(self.kit_block(self.run_hook(self.home).stdout)[1])
         self.assertEqual((listed['kits'], listed['refused'][0]['name']), ([], 'standin'))
@@ -771,7 +776,7 @@ class SessionStart(unittest.TestCase):
     @KIT_TESTS
     def test_a_kit_sentence_with_quotes_and_backslashes_is_printed_unchanged(self):
         sentence = 'Say "hi"\n then C:\\temp'
-        install_kit_script(self.home)
+        install_script(self.home, KIT_SCRIPT)
         install_kit(self.home, applies_when=sentence)
         listed = json.loads(self.kit_block(self.run_hook(self.home).stdout)[1])
         self.assertEqual(listed['kits'][0]['applies_when'], sentence)
@@ -788,8 +793,58 @@ class SessionStart(unittest.TestCase):
         self.check_no_kit_block_and_the_skill_still_prints()
 
     def test_a_failing_kit_script_is_noted_and_the_skill_still_prints(self):
-        install_kit_script(self.home, 'import sys\nsys.exit(1)\n')
+        install_script(self.home, KIT_SCRIPT, 'import sys\nsys.exit(1)\n')
         self.check_no_kit_block_and_the_skill_still_prints()
+
+    def due_lines(self, stdout):
+        return [line for line in stdout.splitlines() if line.startswith('A skills check is due')]
+
+    @SKILLS_CHECK_TESTS
+    def test_a_due_check_prints_one_line_on_a_fresh_start(self):
+        install_script(self.home, SKILLS_CHECK_SCRIPT)
+        p = self.run_hook(self.home)
+        self.assertEqual(p.returncode, 0)
+        [line] = self.due_lines(p.stdout)
+        self.assertIn('"due": true', line)
+        self.assertIn('/skills-check', line)
+        self.assertIn('started from a plan, a handoff or by another session', line)
+
+    @SKILLS_CHECK_TESTS
+    @KIT_TESTS
+    def test_the_due_line_comes_after_the_kit_block(self):
+        install_script(self.home, KIT_SCRIPT)
+        install_script(self.home, SKILLS_CHECK_SCRIPT)
+        p = self.run_hook(self.home)
+        [line] = self.due_lines(p.stdout)
+        self.assertLess(p.stdout.index('</kits-session-start>'), p.stdout.index(line))
+
+    @SKILLS_CHECK_TESTS
+    def test_no_line_on_clear_or_compact(self):
+        install_script(self.home, SKILLS_CHECK_SCRIPT)
+        for source in ('clear', 'compact'):
+            with self.subTest(source=source):
+                p = self.run_hook(self.home, source)
+                self.assertEqual((p.returncode, self.due_lines(p.stdout)), (0, []))
+
+    @SKILLS_CHECK_TESTS
+    def test_no_line_when_not_due(self):
+        install_script(self.home, SKILLS_CHECK_SCRIPT)
+        hour_ago = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+        with open(f'{self.home}/.claude/skills-check-last.json', 'w', encoding='utf-8') as f:
+            json.dump({'time': hour_ago.strftime('%Y-%m-%dT%H:%M:%SZ')}, f)
+        p = self.run_hook(self.home)
+        self.assertEqual((p.returncode, self.due_lines(p.stdout)), (0, []))
+
+    @KIT_TESTS
+    def test_a_failing_due_prints_nothing(self):
+        self.install_linked_skill('FIXTURE RULE BODY\n')
+        install_script(self.home, KIT_SCRIPT)
+        before = self.run_hook(self.home)
+        install_script(self.home, SKILLS_CHECK_SCRIPT, 'import sys\nsys.exit(1)\n')
+        p = self.run_hook(self.home)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.due_lines(p.stdout), [])
+        self.assertEqual(p.stdout, before.stdout)
 
     # CI machines have no real ~/.claude; everywhere else a missing file must fail, not skip.
     @unittest.skipIf(os.environ.get('CI') == 'true', 'reads the real ~/.claude, which CI does not have')
@@ -843,7 +898,7 @@ class SettingsSnippet(unittest.TestCase):
 
     @KIT_TESTS
     def test_kit_offer_command_holds_a_turn_that_names_a_path(self):
-        install_kit_script(self.home)
+        install_script(self.home, KIT_SCRIPT)
         install_kit(self.home)
         command = next(c for c in self.commands('Stop') if 'remind-kit-offer' in c)
         transcript = f'{self.home}/session.jsonl'
@@ -895,7 +950,7 @@ class KitOfferHook(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix='kit-offer-test-')
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        install_kit_script(self.home)
+        install_script(self.home, KIT_SCRIPT)
         self.project = f'{self.home}/project'  # no CLAUDE.md, no .git
         os.makedirs(self.project)
         self.path = f'{self.home}/session.jsonl'

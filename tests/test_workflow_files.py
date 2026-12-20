@@ -306,6 +306,16 @@ class AgentFiles(unittest.TestCase):
                 self.assertIn(must, text)
         self.assertLessEqual(len(text.splitlines()), 30)
 
+    def test_section_keeps_the_full_pipeline_and_the_app_worktrees(self):
+        # brainstorming builds a change shown whole with no design doc or plan, and the worktree cleanup of
+        # finishing-a-development-branch takes any path holding `worktrees/`, as the app's session worktrees do.
+        text = read('claude-md/agentic-workflow.md')
+        for must in ('its spec and plan included', 'shown whole', 'one-file tool', '`.claude/worktrees/<name>`',
+                     'only archiving that session removes it', '`finishing-a-development-branch`',
+                     '`using-git-worktrees`'):
+            with self.subTest(must=must):
+                self.assertIn(must, text)
+
     def test_skills_check_skill_holds_the_contract(self):
         fields, body = frontmatter(read('skills/skills-check/SKILL.md'))
         self.assertEqual(fields['name'], 'skills-check')

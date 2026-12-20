@@ -423,7 +423,9 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
             'claude-workflow#91'),
            ('2026-12-18', "The kit offer is checked at the turn's end", 'claude-workflow#93'),
            ('2026-12-20', 'Skills check: /skills-check, its offer when due, and a search before every kit design',
-            'claude-workflow#96'))
+            'claude-workflow#96'),
+           ('2026-12-20', "A Full design takes the whole pipeline, and no skill removes an app session's worktree",
+            'claude-workflow#97'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.

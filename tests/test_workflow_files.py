@@ -364,21 +364,11 @@ class AgentFiles(unittest.TestCase):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 
-    def test_section_points_to_the_plan_pairs_rules(self):
+    def test_the_ended_plan_pairs_measure_leaves_the_section(self):
         text = read('claude-md/agentic-workflow.md')
-        for must in ('~/.claude/docs/plan-pairs.md', '`plan-writer`'):
-            self.assertIn(must, text)
-        self.assertNotIn('two plans', text)  # every subagent reads the section: no writer learns of the other plan
-        self.assertLessEqual(len(text.splitlines()), 30)
-
-    def test_plan_pairs_rules_hold_the_contract(self):
-        text = read('claude-md/plan-pairs.md')
-        for must in ('workflow-log.jsonl', '`plan_pair`', '`plan_effort`', '`not_built`', '`questions`',
-                     '`effort: medium`', '`effort: xhigh`', '`plan-writer`', 'NEEDS_CONTEXT', 'SendMessage',
-                     'simplify A, review A, simplify B, review B', '-plan-<level>.md', 'never chooses',
-                     'paired plans', 'CHECKPOINT', '2026-12-20', 'stays at `medium`', 'early stop'):
-            with self.subTest(must=must):
-                self.assertIn(must, text)
+        for gone in ('plan-pairs.md', 'plan pairs', '`plan-writer`'):
+            self.assertNotIn(gone, text)
+        self.assertFalse(os.path.exists(os.path.join(ROOT, 'claude-md', 'plan-pairs.md')))
 
     def test_section_points_to_the_replay_rules(self):
         text = read('claude-md/agentic-workflow.md')

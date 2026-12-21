@@ -706,11 +706,14 @@ class Report(ReportBase):
         self.session([user('older typed'), user('This session is being continued', isCompactSummary=True)], sid='old')
         self.assertIn('main_calls=1 typed=2 ', section(self.run_report(), 'Questions:')[0])
 
-    def test_the_ended_trial_leaves_the_brief_and_stays_in_the_json(self):
-        # 5 full runs with advisor true: --brief no longer counts them; --json keeps the count, with no target
+    def test_the_ended_trials_leave_the_brief_and_the_advisor_trial_stays_in_the_json(self):
+        # 5 full runs with advisor true and 11 paired plans: --brief counts neither; --json keeps the advisor count
         self.records([run_record() for _ in range(5)] +
-                     [run_record(path='small'), run_record(advisor=False)])
-        self.assertEqual(self.run_report('--brief').splitlines()[1], 'Trial: paired plans 0/10 by 2026-12-20')
+                     [run_record(path='small'), run_record(advisor=False)] +
+                     [dict(plan_record(branch=f'b{i}'), schema=9, plan_pair=PAIR) for i in range(11)])
+        brief = self.run_report('--brief', '--now', '2026-12-21T00:00:00Z')
+        self.assertNotIn('Trial', brief)
+        self.assertNotIn('CHECKPOINT', brief)
         self.assertEqual(self.json()['totals']['advisor']['trial'], 'runs 5')
 
     def test_since_drops_older_rows_and_runs(self):
@@ -946,37 +949,21 @@ class Report(ReportBase):
                       run_record(branch='feature/last-week', date='2026-10-30T12:00:00Z',
                                  simplify=RAN_NO)])
         brief = self.run_report('--brief').splitlines()
-        self.assertLessEqual(len(brief), 3)
+        self.assertLessEqual(len(brief), 2)
         # the one more is this run's own "no session transcript found"; last week's run is not counted
-        self.assertEqual(brief[2], 'WARN: simplify did not run on feature/skipped (2026-11-05) (+1 more, run --health)')
+        self.assertEqual(brief[1], 'WARN: simplify did not run on feature/skipped (2026-11-05) (+1 more, run --health)')
         self.assertEqual(self.kinds('--since', '2026-11-02'), ['simplify_not_run', 'no_transcript'])
         self.assertNotIn('Consultations with no note', '\n'.join(brief))
         self.assertIn('missing=1', section(self.run_report(), 'Advisor notes:')[0])
-
-    def test_brief_counts_plan_pairs_and_marks_the_checkpoints(self):
-        pair = {'built': 'medium', 'plans': [{'effort': 'medium'}, {'effort': 'xhigh'}]}
-        def pairs_part(n, *args, full=()):
-            self.tearDown()
-            self.setUp()  # a fresh log: records() appends
-            self.records([dict(plan_record(branch=f'b{i}'), schema=9, plan_pair=pair) for i in range(n)] + list(full))
-            return self.run_report('--brief', *args).splitlines()[1].removeprefix('Trial: ')
-        self.assertEqual(pairs_part(0), 'paired plans 0/10 by 2026-12-20')
-        for n, mark in ((5, False), (6, True), (7, True), (10, True), (11, True)):
-            self.assertEqual(pairs_part(n).endswith(' CHECKPOINT'), mark, n)
-        self.assertEqual(pairs_part(1, '--now', '2026-12-20T12:00:00Z'), 'paired plans 1/10 by 2026-12-20')
-        self.assertTrue(pairs_part(1, '--now', '2026-12-21T00:00:00Z').endswith(' CHECKPOINT'))
-        # only plan records count: a Full record carrying plan_pair is no paired plan
-        self.assertEqual(pairs_part(1, full=[dict(run_record(branch='f'), schema=9, plan_pair=pair)]),
-                         'paired plans 1/10 by 2026-12-20')
 
     def test_brief_counts_further_warnings(self):
         no = RAN_NO
         self.records([run_record(branch='one', simplify=no), run_record(branch='two', simplify=no),
                       run_record(branch='three', simplify=no)])
         brief = self.run_report('--brief').splitlines()
-        self.assertEqual(len(brief), 3)
+        self.assertEqual(len(brief), 2)
         # the 2 other simplify warnings, then the 3 runs' "no session transcript found"
-        self.assertEqual(brief[2], 'WARN: simplify did not run on one (2026-11-05) (+5 more, run --health)')
+        self.assertEqual(brief[1], 'WARN: simplify did not run on one (2026-11-05) (+5 more, run --health)')
 
     def test_brief_notes_commits_since_the_last_export(self):
         repo, change = self.repo()
@@ -986,10 +973,10 @@ class Report(ReportBase):
         subprocess.run(['git', '-C', repo, 'update-ref', 'refs/remotes/origin/main', head], check=True, env=CLEAN_ENV)
         stamp = self.stamp(json.dumps({'repo': repo, 'sha': exported, 'date': '2026-11-08T17:44:28Z'}))
         brief = self.run_report('--brief', '--export-stamp', stamp).splitlines()
-        self.assertEqual(len(brief), 3)
-        self.assertTrue(brief[2].endswith(
+        self.assertEqual(len(brief), 2)
+        self.assertTrue(brief[1].endswith(
             '; Template: 2 commits on main since the last export (2026-11-08T17:44:28Z), run /workflow-export'),
-            brief[2])
+            brief[1])
 
     def test_brief_is_silent_without_a_usable_stamp(self):
         repo, change = self.repo()
@@ -1007,15 +994,15 @@ class Report(ReportBase):
             with self.subTest(name):
                 path = os.path.join(self.root, 'missing.json') if text is None else self.stamp(text)
                 brief = self.run_report('--brief', '--export-stamp', path).splitlines()
-                self.assertEqual(len(brief), 3)
-                self.assertNotIn('Template:', brief[2])
+                self.assertEqual(len(brief), 2)
+                self.assertNotIn('Template:', brief[1])
 
     def test_old_records_are_unknown_not_flagged(self):
         old = run_record(branch='feature/old', simplify={'applied': 0, 'skipped': 0})
         del old['fix_growth']
         self.records([old])
         # its only warning is the missing transcript, not "simplify did not run"
-        self.assertEqual(self.run_report('--brief').splitlines()[2],
+        self.assertEqual(self.run_report('--brief').splitlines()[1],
                          'WARN: feature/old (2026-11-05): no session transcript found')
         out = self.run_report()
         self.assertNotIn('WARN', out)
@@ -1147,11 +1134,10 @@ class Report(ReportBase):
         self.assertIn('skipped=0', out)
         self.assertIn('main_calls=0', out)
         brief = self.run_report('--brief').splitlines()
-        self.assertEqual(len(brief), 3)
+        self.assertEqual(len(brief), 2)
         self.assertIn('0%', brief[0])
         self.assertNotIn('STOP', brief[0])
-        self.assertEqual(brief[1], 'Trial: paired plans 0/10 by 2026-12-20')
-        self.assertIn('Consultations with no note: 0', brief[2])
+        self.assertIn('Consultations with no note: 0', brief[1])
 
     def test_simplify_spend_is_unknown_not_zero(self):
         # simplify's agents are no step kind, so no dispatch feeds its row
@@ -1619,7 +1605,7 @@ class HealthCheck(HealthRows):
         self.pair_session('one')
         brief = self.run_report('--brief', '--now', later + 'T12:00:00Z')
         self.assertNotIn('pairs:', brief)
-        self.assertEqual(len(brief.splitlines()), 3)
+        self.assertEqual(len(brief.splitlines()), 2)
 
     def handed_off(self, calls, brief=None):
         """An old session aaaa that dispatches an implementer, then makes calls, (prompt, result) pairs of
@@ -1752,7 +1738,7 @@ class HealthCheck(HealthRows):
 
     def test_a_previous_run_last_week_still_ends_at_its_record_write(self):
         self.two_runs_with_an_error_in_the_first('2026-10-30T12:00:00Z', '2026-11-05T12:00:00Z')
-        self.assertEqual(self.run_report('--brief').splitlines()[2], 'Consultations with no note: 0')
+        self.assertEqual(self.run_report('--brief').splitlines()[1], 'Consultations with no note: 0')
 
     def probe_then_run(self, started=None):
         """A not-found probe at 10:00:03Z, then from 10:00:31Z a simplify, a final review and the record write."""
@@ -1891,7 +1877,7 @@ class HealthCheck(HealthRows):
         self.session(rows, project='proj')
         self.records([run_record(head='c0ffee01', simplify=RAN_NO)])
         self.assertEqual(self.health(), ['WARN: simplify did not run on b (2026-11-05)'])
-        self.assertEqual(self.run_report('--brief').splitlines()[2], 'WARN: simplify did not run on b (2026-11-05)')
+        self.assertEqual(self.run_report('--brief').splitlines()[1], 'WARN: simplify did not run on b (2026-11-05)')
 
     def test_missing_startup_guidelines_is_flagged(self):
         self.session([self.simplify(), self.record_write('c0ffee01')], project='proj')
@@ -1953,8 +1939,8 @@ class HealthCheck(HealthRows):
         self.assertEqual(len(health), 11)
         self.assertIn('WARN: old (2026-11-01): no session transcript found', health)
         brief = self.run_report('--brief').splitlines()
-        self.assertEqual(len(brief), 3)
-        self.assertEqual(brief[2], health[0] + ' (+9 more, run --health)')
+        self.assertEqual(len(brief), 2)
+        self.assertEqual(brief[1], health[0] + ' (+9 more, run --health)')
 
 
     def test_review_without_findings_line_is_flagged(self):
@@ -2031,7 +2017,7 @@ class HealthCheck(HealthRows):
         self.records([run_record(head='c0ffee01', fix_growth=None)])
         self.assertEqual(self.run_report('--health').splitlines(),
                          ['Health: no problems', 'b (2026-11-05): fixed, not proportionate: 2'])
-        self.assertEqual(self.run_report('--brief').splitlines()[2], 'Consultations with no note: 0')
+        self.assertEqual(self.run_report('--brief').splitlines()[1], 'Consultations with no note: 0')
 
     def run_on_repo(self, repo, runs):
         """One session holding the runs, each a (record, final review report): simplify, the final review, then the
@@ -2170,7 +2156,7 @@ class HealthCheck(HealthRows):
         self.records([run_record(), run_record(branch='two', project=self.root, base='y', head='z')])
         self.assertEqual(self.run_report('--health').splitlines(),
                          ['Health: no problems', 'Git evidence unavailable for 2 runs'])
-        self.assertEqual(self.run_report('--brief').splitlines()[2], 'Consultations with no note: 0')
+        self.assertEqual(self.run_report('--brief').splitlines()[1], 'Consultations with no note: 0')
 
     def test_a_session_still_running_is_not_flagged_yet(self):
         self.session([self.startup()] + self.agent('im', subagent_type='implementer', description='Implement Task 1'),
@@ -2202,7 +2188,7 @@ class HealthCheck(HealthRows):
             'WARN: session sess-1.jsonl ran workflow agents but wrote no run record',
             'WARN: session sess-2.jsonl ran workflow agents but wrote no run record'])
         self.assertEqual(self.kinds(), ['unrecorded_session', 'unrecorded_session'])
-        self.assertEqual(self.run_report('--brief').splitlines()[2],
+        self.assertEqual(self.run_report('--brief').splitlines()[1],
                          'WARN: session sess-1.jsonl ran workflow agents but wrote no run record (+1 more, run --health)')
 
     def launcher(self, cwd, sid='sess-1'):
@@ -2650,7 +2636,7 @@ class HealthCheck(HealthRows):
         facts = warn + 'record lacks headline, spec, goal'
         mismatch = warn + "task_review step 1's agent id im1 belongs to a non-step dispatch"
         review_step = {'step': 'task_review', 'task': 1, 'round': 0, 'wave': None}
-        trial = "Advisor share of this week's Fable use: 0% ($0.00 of $0.00)\nTrial: paired plans 0/10 by 2026-12-20\n"
+        share = "Advisor share of this week's Fable use: 0% ($0.00 of $0.00)\n"
         review = {'step': 'task_review', 'agent_id': 'tr1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}
         for steps, health, brief, page, warnings in (
                 ([review], [strengths, facts], strengths + ' (+1 more, run --health)', 'be8787c50489a813',
@@ -2661,7 +2647,7 @@ class HealthCheck(HealthRows):
                                       (facts, 'record_fact_missing', None)])):
             out = self.old_record_outputs(steps)
             self.assertEqual(out['health'], '\n'.join(health + ['Git evidence unavailable for 1 runs\n']))
-            self.assertEqual(out['brief'], trial + brief + '\n')
+            self.assertEqual(out['brief'], share + brief + '\n')
             self.assertEqual(out['warnings'], warnings)
             self.assertEqual(out['html'], page)
             self.assertNotIn('implement', out['scoreboard'])

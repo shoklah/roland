@@ -32,10 +32,9 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
   --no-cache  read and write no cache; the output is the same
   --since     ignore transcript rows and run records before this date (UTC); --health and --brief default it to
               7 days before --now, --json and --html read everything
-  --brief     at most 3 lines: this week's advisor share of Fable use, the paired plans' count, then this week's
-              first WARN line (the unpriced_model ones come last) with a count of the rest, or else the
-              consultations with no note, then any commits on main since the last template export; the count reads
-              every run record
+  --brief     at most 2 lines: this week's advisor share of Fable use, then this week's first WARN line (the
+              unpriced_model ones come last) with a count of the rest, or else the consultations with no note, then
+              any commits on main since the last template export
   --health    every WARN line for the runs since --since, from the run log, the runs' transcripts and git, for
               this week's sessions with no run record and no row in the last hour, for this week's plan reviews
               with no plan-simplifier since the previous plan review, for this week's typed triggers whose skill
@@ -379,10 +378,6 @@ PATH_PHASES = {'plan': 'design', 'full': 'coordination', 'small': 'implement'}
 AGENT_PHASES = {'plan-writer': 'plan_writing'}
 
 STOP_SHARE = 25.0
-# The plan pairs measure, its early-stop checkpoint and its end, as ~/.claude/docs/plan-pairs.md says.
-PLAN_PAIRS = 10
-PLAN_PAIRS_STOP = 6
-PLAN_PAIRS_END = '2026-12-20'
 # The workflow's major changes (the UTC install day, title, PR ref naming the repo), oldest first, exported whole as
 # --json's "changes": a merge that changes what a session or agent must do, or starts a measure the charts show, adds
 # its row in the PR, its day set in the change that merges with it; a change to what a report or record carries is
@@ -427,7 +422,8 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
             'claude-workflow#96'),
            ('2026-12-20', "A Full design takes the whole pipeline, and no skill removes an app session's worktree",
             'claude-workflow#97'),
-           ('2026-12-20', 'A wave marker counts only as its own line under the task heading', 'claude-workflow#98'))
+           ('2026-12-20', 'A wave marker counts only as its own line under the task heading', 'claude-workflow#98'),
+           ('2026-12-20', 'Plan pairs end', 'claude-workflow#95'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -3659,14 +3655,6 @@ def trial(runs):
     return f"runs {sum(1 for r in runs if r.get('path') == 'full' and r['advisor'])}"
 
 
-def plan_pairs(runs, now):
-    n = sum(1 for r in runs if field(r, 'path', str, None) == 'plan' and r['plan_pair'] is not None)
-    text = f'paired plans {n}/{PLAN_PAIRS} by {PLAN_PAIRS_END}'
-    if n >= PLAN_PAIRS_STOP or now.date().isoformat() > PLAN_PAIRS_END:
-        text += ' CHECKPOINT'
-    return text
-
-
 def group_totals(group):
     """The group of runs' count, and its summed tasks, fix rounds, stops, final findings and failing-test results."""
     tot = {'runs': len(group), 'tasks': 0, 'fix_rounds': 0, 'stops': 0}
@@ -3782,7 +3770,7 @@ def brief_report(tr, runs, now, records, projects_root, pins, spans, stamp_path,
         last += '; ' + drift
     lines = ["Advisor share of this week's Fable use: " + share_text(tr.week_advisor.get(week, 0.0),
                                                                     tr.week_fable.get(week, 0.0)),
-             f'Trial: {plan_pairs(records, now)}', last]
+             last]
     return '\n'.join(lines)
 
 

@@ -321,9 +321,9 @@ class AgentsAndScripts(HomeFixture):
     def test_docs_copy_into_place(self):
         write(self.path('docs', 'another-doc.md'), 'theirs\n')
         self.ok('docs')
-        self.assertEqual(sorted(os.listdir(self.path('docs'))), ['another-doc.md', 'kits.md', 'plan-pairs.md', 'replay.md'])
+        self.assertEqual(sorted(os.listdir(self.path('docs'))), ['another-doc.md', 'kits.md', 'replay.md'])
         self.assertEqual(read(self.path('docs', 'another-doc.md')), 'theirs\n')
-        for name in ('kits.md', 'plan-pairs.md', 'replay.md'):
+        for name in ('kits.md', 'replay.md'):
             self.assertEqual(read(self.path('docs', name), 'rb'),
                              INSTALLER.local_text(read(os.path.join(ROOT, 'claude-md', name), 'rb')))
 

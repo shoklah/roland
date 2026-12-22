@@ -442,7 +442,9 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-20', 'Plan pairs end', 'claude-workflow#95'),
            ('2026-12-22', 'Opus and Sonnet seats named without a version', 'claude-workflow#101'),
            ('2026-12-22', 'A late change is reviewed again, and a re-check counts every listed finding',
-            'claude-workflow#106'))
+            'claude-workflow#106'),
+           ('2026-12-22', 'Run and change summaries offered', 'claude-workflow#108'),
+           ('2026-12-22', 'Only the widest due summary is offered', 'claude-workflow#109'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -2579,21 +2581,23 @@ def guard_refusals(projects_root, since, now):
 def run_spans(projects_root, records, now):
     """Map each record's index in records, the whole run log, to (transcript_path, start, end), as timestamps.
 
-    end is the main-transcript Bash row that wrote the run's record. For a record with a "started" time, it is the
-    first whose "started" value is the record's, as written, in JSON, Python or shell-escaped quotes, and start is that
-    time. Otherwise it is the first whose "head" value is the run's head, since the next run's record names that head
-    again as its base, perhaps in another session, and start is the previous record-writing row in that transcript, one
-    whose "head" value is any record's head, or None for the transcript's start. So a run a report leaves out still
-    ends where its record was written, and a command that mentions the log without a record's "head" or "started"
-    value ends nothing. A run whose record write isn't found has no span, and a span ends at now at the latest, since
-    rows after now are ignored. A handed-off run starts no earlier than each row where a span ends that an earlier
-    transcript of its chain_paths holds, as its own row or a fork's copy, up to that one's handoff, so the window never
-    holds an earlier run's rows; a row there that ends no span, such as a draft of the run's own record in a command
-    that names the log, moves no start.
+    end is a main-transcript Bash row that names the run log and holds the run's record. For a record with a "started"
+    time, it holds the record's "started" value, as written, in JSON, Python or shell-escaped quotes, and start is
+    that time. Among such rows, one that also holds the record's own "date" value wins, which tells apart records
+    sharing a "started", as a plan and its implementation do; then one in a later transcript of the handoff chain
+    wins over one an earlier transcript holds up to its handoff, so a draft of the record made before a handoff ends
+    nothing; then the first, by transcript and row order. Otherwise end is the first row whose "head" value is the
+    run's head, since the next run's record names that head again as its base, perhaps in another session, and start
+    is None, the transcript's start. So a run a report leaves out still ends where its record was written, and a
+    command that mentions the log without a record's "head" or "started" value ends nothing. A run whose record write
+    isn't found has no span, and a span ends at now at the latest, since rows after now are ignored.
 
-    When records share a "started", as a plan and its implementation in one session do, each ends at the first row
-    holding that "started" that also holds its own "date" value, if there is one, and starts no earlier than the end
-    of the one written before it in that transcript.
+    A run then starts no earlier than each row where a span ends that an earlier transcript of its chain_paths holds
+    up to that one's handoff, or that its own transcript holds before its end when the run has no "started" or that
+    span shares its "started", as its own row or a fork's copy. So a handed-off run never holds an earlier run's rows,
+    a run with no "started" starts where the last one before it ended, records sharing a "started" follow one
+    another, a run's own "started" is kept against a record its session wrote after it, and a row that ends no span,
+    such as a retry, a grep or a draft of a record in a command that names the log, moves no start.
     """
     heads = [(i, re.compile(r'"head"\s*:\s*"' + re.escape(r['head'])))
              for i, r in enumerate(records) if isinstance(r.get('head'), str) and r['head']]
@@ -2605,7 +2609,6 @@ def run_spans(projects_root, records, now):
     if not heads and not starts:
         return spans
     for path in main_transcripts(projects_root):
-        start = None
         writes[path] = []  # the times of its rows holding a record's "started" or "head", copied rows included
         for timestamp, kind, command in transcript_events(path)[0]:
             if kind != 'write':
@@ -2614,30 +2617,26 @@ def run_spans(projects_root, records, now):
             command = command.replace('\\"', '"').replace("'", '"')
             starters = [s for s in starts if s[1].search(command)]
             for i, _, own_date, started in starters:
-                if i not in dated:
-                    span = (path, started, min(timestamp, last))
-                    if own_date.search(command):
+                has_date, held = bool(own_date.search(command)), spans.get(i)
+                # whether the held row is one an earlier transcript of this one's chain holds up to its handoff
+                later = held is not None and any(p == held[0] and held[2] <= cutoff
+                                                 for p, cutoff in chain_paths(path)[:-1])
+                if held is None or (has_date, later) > (i in dated, False):
+                    spans[i] = (path, started, min(timestamp, last))
+                    if has_date:
                         dated.add(i)
-                        spans[i] = span
-                    else:
-                        spans.setdefault(i, span)
             owners = [i for i, written in heads if written.search(command)]
             for i in owners:
                 if i not in by_start:
-                    spans.setdefault(i, (path, start, min(timestamp, last)))
-            if owners:
-                start = timestamp
+                    spans.setdefault(i, (path, None, min(timestamp, last)))
             if owners or starters:
                 writes[path].append(min(timestamp, last))
-    shared = {}  # the ends of the spans by "started" that share a transcript and a start
-    ends = {end for _, _, end in spans.values()}
+    ends = {}  # each time a span ends at: the starts of the spans ending there
+    for _, start, end in spans.values():
+        ends.setdefault(end, set()).add(start)
     for i, (path, start, end) in spans.items():
-        if i in by_start:
-            shared.setdefault((path, start), []).append(end)
-    for i, (path, start, end) in spans.items():
-        earlier = [t for p, cutoff in chain_paths(path)[:-1] for t in writes.get(p, [])
-                   if t <= cutoff and t in ends]
-        earlier += [e for e in shared.get((path, start), []) if e < end] if i in by_start else []
+        earlier = [t for p, cutoff in chain_paths(path) for t in writes.get(p, [])
+                   if t in ends and (t <= cutoff if cutoff else t < end and (start is None or start in ends[t]))]
         if earlier:
             spans[i] = (path, max(earlier + ([start] if start else [])), end)
     return spans

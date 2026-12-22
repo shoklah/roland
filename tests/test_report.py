@@ -152,6 +152,12 @@ def plan_record(**over):
             if k not in ('tasks', 'fix_rounds', 'failing_test', 'fix_growth', 'simplify', 'base', 'head')}
 
 
+def record_fields(head, base='0000aaaa', started=None, date=None):
+    """The fields of a record's JSON that a command writing it holds, without the braces."""
+    fields = f'"base": "{base}", "head": "{head}"' + (f', "started": "{started}"' if started else '')
+    return fields + (f', "date": "{date}"' if date else '')
+
+
 def section(out, title):
     """Lines of the report section that starts with `title`, up to the next unindented line."""
     lines = out.splitlines()
@@ -1563,8 +1569,7 @@ class HealthRows(ReportBase):
 
     def record_write(self, head, base='0000aaaa', started=None, command=None, date=None):
         """The Bash row that appends the record with head to the log: an echo of its JSON, or command when given."""
-        fields = f'"base": "{base}", "head": "{head}"' + (f', "started": "{started}"' if started else '')
-        fields += f', "date": "{date}"' if date else ''
+        fields = record_fields(head, base, started, date)
         command = command or f'echo \'{{{fields}}}\' >> "$HOME/.claude/workflow-log.jsonl"'
         return asst('w-' + head, content=[tool_use('w' + head, 'Bash', {'command': command})], ts=self.ts())
 
@@ -1646,13 +1651,13 @@ class HealthCheck(HealthRows):
         self.session(old, project='proj', sid='aaaa')
         self.last_session('\n'.join(prompt for prompt, _ in calls) if brief is None else brief, started)
 
-    def last_session(self, brief, started):
+    def last_session(self, brief, started, date=None):
         """A session bbbb whose first user row holds brief, that runs the final review and writes the record of the
-        run that started at started, and that record in the log."""
+        run that started at started, its command holding date when given, and that record in the log."""
         new = [self.briefed(brief)]
         new += self.reviewed('fr', 'ok\nFindings: critical=0 important=0 minor=0 unneeded=0 strengths=0', sid='bbbb',
                              subagent_type='final-reviewer', description='Final review')
-        new.append(self.record_write('c0ffee01', started=started))
+        new.append(self.record_write('c0ffee01', started=started, date=date))
         self.session(new, project='proj', sid='bbbb')
         steps = [{'step': 'final_review', 'agent_id': 'fr', 'findings': [], 'strengths': [],
                   'counts': {'critical': 0, 'important': 0, 'minor': 0, 'unneeded': 0}}]
@@ -2461,34 +2466,88 @@ class HealthCheck(HealthRows):
         data = self.json()
         [run] = data['runs']
         a = os.path.join(self.projects, 'proj', 'aaaa.jsonl')
-        self.assertEqual([d['agent'] for d in run['dispatches']], ['implementer', 'final-reviewer'])
-        self.assertEqual([d['step'] for d in run['dispatches']], [None, 0])
+        self.assert_whole_chain(data)
         # aaaa's three main calls up to the handoff call, and bbbb's dispatch and record write
         self.assertEqual(run['context']['calls'], 5)
-        self.assertNotIn('unrecorded_session', self.kinds())
-        self.assertNotIn('step_agent_unknown', self.kinds())
+        self.assertNotIn('unrecorded_session', self.kinds(data=data))
         session_a = next(s for s in data['sessions'] if s['file'] == a)
         # only the row after the handoff is the old session's
         self.assertEqual(session_a['models']['claude-opus-5-5']['input'], 10)
         self.assertEqual(session_a['context']['calls'], 1)
 
-    def test_a_record_drafted_before_a_handoff_starts_no_run_there(self):
-        # the middle session drafts the record in a file, in a command that names the run log, then hands off
+    def agents_by_branch(self):
+        """Each run's dispatched agents, in order, by its record's branch."""
+        return {r['record']['branch']: [d['agent'] for d in r['dispatches']] for r in self.json()['runs']}
+
+    def drafted(self, middle, date=None):
+        """A chain of three sessions, aaaa, middle and bbbb: aaaa dispatches an implementer, middle drafts the run's
+        record in a file, in a command that names the run log, and bbbb runs the final review and writes the record,
+        both holding date when given. Returns the --json data."""
         started = '2026-11-05T10:00:00Z'
-        fields = f'"base": "0000aaaa", "head": "c0ffee01", "started": "{started}"'
+        fields = record_fields('c0ffee01', started=started, date=date)
         old = self.reviewed('im', 'DONE', sid='aaaa', subagent_type='implementer', description='Implement Task 1')
         self.session(old + self.handoff('Handoff 1: one'), project='proj', sid='aaaa')
         draft = f"cat > run-record.json <<'EOF'\n{{{fields}}}\nEOF\necho 'next: append it to workflow-log.jsonl'"
-        middle = [self.briefed('Handoff 1: one'),
-                  asst('draft', content=[tool_use('draft', 'Bash', {'command': draft})], ts=self.ts())]
-        # the last session's transcript sorts before the middle one's, so the real write is read first
-        self.session(middle + self.handoff('Handoff 2: two'), project='proj', sid='cccc')
-        self.last_session('Handoff 2: two', started)
-        data = self.json()
+        rows = [self.briefed('Handoff 1: one'), self.shell(draft)]
+        self.session(rows + self.handoff('Handoff 2: two'), project='proj', sid=middle)
+        self.last_session('Handoff 2: two', started, date)
+        return self.json()
+
+    def assert_whole_chain(self, data):
         [run] = data['runs']
         self.assertEqual([d['agent'] for d in run['dispatches']], ['implementer', 'final-reviewer'])
         self.assertEqual([d['step'] for d in run['dispatches']], [None, 0])
         self.assertNotIn('step_agent_unknown', self.kinds(data=data))
+
+    def test_a_record_drafted_before_a_handoff_starts_no_run_there(self):
+        # the last session's transcript sorts before the middle one's, so the real write is read first
+        self.assert_whole_chain(self.drafted('cccc'))
+
+    def test_a_record_drafted_before_a_handoff_ends_no_run_there(self):
+        # the middle session's transcript sorts before the last one's, so the draft is read first
+        self.assert_whole_chain(self.drafted('abbb'))
+
+    def test_a_dated_draft_before_a_handoff_ends_no_run_there(self):
+        self.assert_whole_chain(self.drafted('abbb', date='2026-11-05T12:00:00Z'))
+
+    def test_a_run_without_started_starts_where_the_last_span_before_it_ends(self):
+        # a grep of r0's record in the log, after the final review, holds its head and ends no span
+        rows = self.reviewed('im', 'DONE', subagent_type='implementer', description='Implement Task 1')
+        rows.append(self.record_write('c0ffee00'))
+        rows += self.reviewed('fr', 'ok', subagent_type='final-reviewer', description='Final review')
+        rows.append(self.shell('grep -c \'"head": "c0ffee00"\' ~/.claude/workflow-log.jsonl'))
+        rows.append(self.record_write('c0ffee01'))
+        self.session(rows, project='proj')
+        self.records([run_record(branch='r0', head='c0ffee00'), run_record(branch='r1', head='c0ffee01')])
+        self.assertEqual(self.agents_by_branch(), {'r0': ['implementer'], 'r1': ['final-reviewer']})
+
+    def test_a_run_keeps_its_started_against_a_record_its_session_wrote_after_it(self):
+        # r1 starts and loads its skill before the row that writes r0's record, in the same session
+        rows = [self.startup()]
+        rows += self.reviewed('im', 'DONE', subagent_type='implementer', description='Implement Task 1')
+        self.clock = 20
+        rows += [self.loaded('subagent-driven-development'), self.record_write('c0ffee00', started='2026-11-05T09:00:00Z')]
+        rows += [self.simplify()] + self.agent('fr', subagent_type='final-reviewer', description='Final review')
+        rows.append(self.record_write('c0ffee01', started='2026-11-05T10:00:19Z'))
+        self.session(rows, project='proj')
+        self.records([run_record(branch='r0', head='c0ffee00', path='small', schema=2, steps=[],
+                                 started='2026-11-05T09:00:00Z'),
+                      run_record(branch='r1', head='c0ffee01', schema=2, steps=[SIMPLIFY_STEP, FINAL_STEP],
+                                 started='2026-11-05T10:00:19Z')])
+        windows = {r['record']['branch']: r['window'] for r in self.json()['runs']}
+        self.assertEqual(windows['r1']['start'], '2026-11-05T10:00:19.000Z')
+        self.assertEqual(self.health(), ['Health: no problems'])
+
+    def test_a_record_written_after_its_sessions_handoff_ends_there(self):
+        # aaaa writes the record after its handoff call; its successor only greps the log for it
+        started = '2026-11-05T10:00:00Z'
+        old = self.handoff() + [self.record_write('c0ffee01', started=started)]
+        self.session(old, project='proj', sid='aaaa')
+        grep = self.shell(f'grep -c \'"started": "{started}"\' ~/.claude/workflow-log.jsonl')
+        self.session([self.briefed(), grep], project='proj', sid='bbbb')
+        self.records([run_record(head='c0ffee01', started=started)])
+        [run] = self.json()['runs']
+        self.assertEqual(os.path.basename(run['window']['transcript']), 'aaaa.jsonl')
 
     def test_a_handed_off_run_starts_after_a_record_sharing_its_started_in_its_chain(self):
         # the old session writes the plan's record, which holds the run's "started" and no head, then hands off
@@ -2502,8 +2561,7 @@ class HealthCheck(HealthRows):
         self.records([plan_record(branch='plan-rec', started=started, date=plan_date),
                       run_record(branch='full-run', head='c0ffee01', schema=2, started=started, date=full_date,
                                  steps=[])])
-        agents = {r['record']['branch']: [d['agent'] for d in r['dispatches']] for r in self.json()['runs']}
-        self.assertEqual(agents, {'plan-rec': ['plan-reviewer'], 'full-run': ['final-reviewer']})
+        self.assertEqual(self.agents_by_branch(), {'plan-rec': ['plan-reviewer'], 'full-run': ['final-reviewer']})
 
     def test_a_handed_off_run_starts_after_a_record_its_forked_predecessor_copied(self):
         # aaaa writes the plan's record and is forked to cccc, which holds that row as a copy and hands off
@@ -2519,8 +2577,7 @@ class HealthCheck(HealthRows):
         self.records([dict(plan_record(branch='plan-rec', started=started, date=plan_date), head='p1a40001'),
                       run_record(branch='full-run', head='c0ffee01', schema=2, started=started, date=full_date,
                                  steps=[])])
-        agents = {r['record']['branch']: [d['agent'] for d in r['dispatches']] for r in self.json()['runs']}
-        self.assertEqual(agents, {'plan-rec': ['plan-reviewer'], 'full-run': ['final-reviewer']})
+        self.assertEqual(self.agents_by_branch(), {'plan-rec': ['plan-reviewer'], 'full-run': ['final-reviewer']})
 
     def test_a_start_session_without_the_marker_joins_no_chain(self):
         self.handed_off([('Implement the plan. Handoff 1: quoted in the text', '(session_id: local_9999, name: n)'),
@@ -2629,8 +2686,7 @@ class HealthCheck(HealthRows):
         new.append(self.record_write('c0ffee01'))
         self.session(new, project='proj', sid='bbbb')
         self.records([run_record(branch='r0', head='c0ffee00'), run_record(branch='r1', head='c0ffee01')])
-        agents = {r['record']['branch']: [d['agent'] for d in r['dispatches']] for r in self.json()['runs']}
-        self.assertEqual(agents, {'r0': ['implementer'], 'r1': ['final-reviewer']})
+        self.assertEqual(self.agents_by_branch(), {'r0': ['implementer'], 'r1': ['final-reviewer']})
 
     def test_planning_session_without_record_is_not_flagged(self):
         # a planning session dispatches a plan reviewer and writes no run record, by design

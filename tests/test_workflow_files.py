@@ -182,6 +182,26 @@ class AgentFiles(unittest.TestCase):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 
+    def test_section_offers_the_run_and_change_summaries(self):
+        text = read('claude-md/agentic-workflow.md')
+        for must in ('`run-summary` when a Small or Full run finishes, right after its run record is written',
+                     '`change-summary` when a PR of a change merges and it is the change\'s last',
+                     'When more than one summary offer is due at one stopping point, offer only the widest '
+                     '(`change-summary`, then `run-summary`, then `session-summary`) and count the narrower ones '
+                     'as offered; any summary offer restarts session-summary\'s clock'):
+            with self.subTest(must=must):
+                self.assertIn(must, text)
+        self.assertNotIn('but not when a run finishes', text)
+
+    def test_the_readmes_state_the_widest_summary_rule(self):
+        for name in ('README.md',):
+            text = read(name)
+            with self.subTest(readme=name):
+                self.assertIn('When more than one summary is due at one stopping point, only the widest is offered '
+                              '(`change-summary`, then `run-summary`, then `session-summary`), and the narrower ones '
+                              'count as offered. Any summary offer restarts the session summary\'s clock.', text)
+                self.assertNotIn('but not when a run finishes', text)
+
     def test_the_readme_names_the_design_and_plan_effort(self):
         text = read('README.md')
         for must in ('| Design and plan | main session | Fable | `medium` |', '| Fable at `medium` |',
@@ -351,6 +371,29 @@ class AgentFiles(unittest.TestCase):
                    "in a quoted heredoc (`<<'EOF'`)"]:
             with self.subTest(must=must):
                 self.assertIn(must, body)
+
+    def test_summary_skills_hold_the_contract(self):
+        shared = ['private artifact', 'linked to the current session', 'sweeper', 'workflow-log.jsonl', 'ledger',
+                  'git log', 'gh pr list --head', 'no run record', '`path`', '`project`']
+        own = {'run-summary': ['branch', 'Resume here', 'Copy', 'screenshot', 'marked as a mockup',
+                               'at least one diagram', 'guide', 'plain words', 'review findings'],
+               'change-summary': ['spec', 'every record', 'went', 'what the design decided', 'task left',
+                                  '~/.claude/skills/run-summary/SKILL.md']}
+        for name, musts in own.items():
+            fields, body = frontmatter(read(f'skills/{name}/SKILL.md'))
+            with self.subTest(skill=name):
+                self.assertEqual(fields['name'], name)
+                self.assertNotIn('disable-model-invocation', fields)
+                self.assertIn('Runs only when the owner types', fields['description'])
+            for must in shared + musts:
+                with self.subTest(skill=name, must=must):
+                    self.assertIn(must, body)
+        run_body = read('skills/run-summary/SKILL.md')
+        change_body = read('skills/change-summary/SKILL.md')
+        for heading in ('What the page contains', 'Rules', 'Finish'):
+            with self.subTest(heading=heading):
+                self.assertIn(f'\n## {heading}\n', run_body)
+                self.assertIn(f'**{heading}**', change_body)
 
     def test_the_readmes_pin_the_skills_command(self):
         for name in ('README.md',):

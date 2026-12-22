@@ -165,11 +165,14 @@ Still unenforced, by design: choosing the path, reading the stage, the fix-round
 
 ### Offered skills and commands
 
-A skill or command the owner triggers is offered at a fixed moment, or never. The session asks one yes/skip question and runs it only on yes; a skip means "not now", and the offer comes back at its next moment.
+A skill or command the owner triggers is offered at a fixed moment, or never. The session asks one yes/skip question and runs it only on yes; a skip means "not now", and the offer comes back at its next moment. When more than one summary is due at one stopping point, only the widest is offered (`change-summary`, then `run-summary`, then `session-summary`), and the narrower ones count as offered. Any summary offer restarts the session summary's clock.
 
 | Skill or command | When it's offered |
 |---|---|
 | `grill-me` | On every Full design, once, right before the owner approves it. |
+| `session-summary` | At the next stopping point each time context has grown by about a third of the window since the last summary or offer, once more near auto-compact, and right before a handoff. |
+| `run-summary` | When a Small or Full run finishes, right after its run record is written. The owner can also run `/run-summary` at any time. |
+| `change-summary` | When a change's last PR merges: no other branch of its spec has an open PR and its plan has no task left. The owner can also run `/change-summary` at any time. |
 | `handoff` | At the cap, at a stopping point, drafted so a yes costs only the switch. After a skip, it comes back once context has grown a further 50K. |
 | Handoff to the other account | At a stopping point, when the weekly all-models % is at 90 or the projected-100% warning fires and `~/.claude/workflow-accounts.json` names another account. After a skip, it comes back once the weekly % has risen a further 5 points or the projected warning starts firing. A 5-hour limit is waited out, never handed off. |
 | Archiving the session | Last, once nothing the owner asked of the session is left open. Never at a handoff, since the successor shares the worktree: the last session of the chain makes the offer and names the earlier ones, left for the owner to archive. An app action, not a skill: on yes the session archives itself. |
@@ -186,7 +189,10 @@ brand/           the mark, the README header, the diagrams' sources and renders,
 claude-md/       the CLAUDE.md section; kits.md: the kit rules, read on demand; replay.md: the replay benchmark's rules, read on demand
 hooks/           dispatch hook, startup hook, commit guard, context cap hook, kit offer hook
 scripts/         failing-test check, workflow report, wave.py, kit.py, replay.py, skills_check.py
-skills/          session-cleanup: the /session-cleanup command;
+skills/          change-summary: the /change-summary command;
+                 run-summary: the /run-summary command;
+                 session-cleanup: the /session-cleanup command;
+                 session-summary: the /session-summary command;
                  skills-check: the /skills-check command;
                  workflow-dashboard: the /workflow-dashboard command
 tools/           replay_dispatches.py: replays past dispatches through the dispatch hook;

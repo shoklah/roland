@@ -2843,11 +2843,12 @@ def dispatch_steps(run, dispatches):
 
 def tie_steps(run, dispatches):
     """ties_by_id, plus each step with no agent_id whose kind has exactly one step in the record and one dispatch in
-    dispatches. A step is tied only when its dispatch is certain, never by order; simplify steps have no dispatch."""
-    ties = ties_by_id(run, dispatches)
+    dispatches. A step is tied only when its dispatch is certain, never by order; simplify steps have no dispatch.
+    A pair's second half is tied to no step."""
+    ties = {i: j for i, j in ties_by_id(run, dispatches).items() if not dispatches[j]['pair']}
     kinds = [s['step'] for s in run['steps']]
     for i, step in enumerate(run['steps']):
-        same = [j for j, d in enumerate(dispatches) if old_kind(run, d) == step['step']]
+        same = [j for j, d in enumerate(dispatches) if old_kind(run, d) == step['step'] and not d['pair']]
         if step['agent_id'] is None and kinds.count(step['step']) == 1 and len(same) == 1:
             ties[i] = same[0]
     return ties
@@ -3305,6 +3306,16 @@ def window_final_report(dispatches):
     return finals[-1] if finals else None
 
 
+def record_final_report(run, dispatches):
+    """The report of the record's final review: for schema 4, the dispatch tie_steps ties to its last final_review
+    step, None when untied or absent; before it, window_final_report's."""
+    if run['schema'] < 4:
+        return window_final_report(dispatches)
+    ties = tie_steps(run, dispatches)
+    last = max((i for i, s in enumerate(run['steps']) if s['step'] == 'final_review'), default=None)
+    return dispatches[ties[last]]['report'] if last in ties else None
+
+
 def check_run(path, start, end, run, pins):
     """Problems shown by the rows timed in (start, end] of the main transcript path and its subagent transcripts, and
     for a schema 2 run its steps against them and against the agents' pins."""
@@ -3350,13 +3361,7 @@ def check_run(path, start, end, run, pins):
             problems.append(problem('count_line_missing',
                                     f"{label} report has no {name}: line: {d['inp'].get('description')}",
                                     step=step, agent=d['inp'].get('subagent_type')))
-    if run['schema'] >= 4:
-        reviews = [d for d in dispatches if not d['pair']]
-        ties = tie_steps(run, reviews)
-        last = max((i for i, s in enumerate(run['steps']) if s['step'] == 'final_review'), default=None)
-        report = reviews[ties[last]]['report'] if last in ties else None
-    else:
-        report = window_final_report(dispatches)
+    report = record_final_report(run, dispatches)
     found = findings_line(report) if report is not None else None
     if found is not None and found != run['final_findings']:
         problems.append(problem('final_findings_differ',
@@ -3672,7 +3677,7 @@ def health(projects_root, runs, now, records, pins, spans):
         problems += goal_problems(r)
         problems += plan_pair_problems(r)
         problems += kit_search_problems(r, span)
-        git_problems, usable = check_git(r, (window_final_report(span_dispatches(*span)) if span else None) or '')
+        git_problems, usable = check_git(r, (record_final_report(r, span_dispatches(*span)) if span else None) or '')
         unavailable += usable is False
         own_warns = [warning(p, run=run_ref(r), label=label) for p in problems + git_problems]
         own_info = []

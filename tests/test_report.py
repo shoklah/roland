@@ -2267,6 +2267,31 @@ class HealthCheck(HealthRows):
             'WARN: elsewhere (2026-11-05): final review asked for a ## Code conventions entry but the branch added none'])
         self.assertEqual(self.kinds(), ['conventions_not_added'])
 
+    def test_records_sharing_a_window_get_their_own_conventions_check(self):
+        repo, change = self.repo()
+        base = change('CLAUDE.md', 'base', text='# Project\n\n## Code conventions\n\n- rule 1\n')
+        one = change('code.txt', 'feat: code only')
+        two = change('code.txt', 'feat: more code')
+        command = (f'echo \'{{"base": "{base}", "head": "{one}"}}\n{{"base": "{base}", "head": "{two}"}}\' '
+                   '>> "$HOME/.claude/workflow-log.jsonl"')
+        self.two_final_reviews(ASKS_FOR_CONVENTION, command)
+        self.records([
+            run_record(branch='one', project=repo, base=base, head=one, schema=4,
+                       steps=[SIMPLIFY_STEP, self.final_step('fr1', important=2)]),
+            run_record(branch='two', project=repo, base=base, head=two, schema=4,
+                       steps=[SIMPLIFY_STEP, self.final_step('fr2', important=1)])])
+        self.assertEqual([line for line in self.health() if 'Code conventions' in line], [
+            'WARN: two (2026-11-05): final review asked for a ## Code conventions entry but the branch added none'])
+
+    def test_an_untied_final_review_step_gets_no_conventions_check(self):
+        repo, change = self.repo()
+        base = change('CLAUDE.md', 'base', text='# Project\n\n## Code conventions\n\n- rule 1\n')
+        head = change('code.txt', 'feat: code only')
+        self.run_on_repo(repo, [(run_record(base=base, head=head, schema=4,
+                                            steps=[SIMPLIFY_STEP, self.final_step('nope', important=1)]),
+                                 ASKS_FOR_CONVENTION)])
+        self.assertNotIn('conventions_not_added', self.kinds())
+
     def test_fix_growth_mismatch_is_flagged(self):
         repo, change = self.repo()
 
@@ -2737,6 +2762,24 @@ class HealthCheck(HealthRows):
                           ('fix-checker', 'final_fix_check', False, 2)])
         self.assertEqual(phase_inputs(run)['final_review'], 120000)
         self.assertEqual(data['totals']['scoreboard']['final_review']['tokens']['input'], 70000)
+
+    def pair_ties(self, final):
+        """(kind, pair, step) of each dispatch in --json, and the final_review step's time, for a schema 4 record
+        of a simplify step and final beside a pair."""
+        self.day = PAIRS_FROM
+        self.schema2_run([SIMPLIFY_STEP, final], self.pair(), schema=4, **AFTER_CUTOVER)
+        run = self.json('--agents', self.pins(), *PAIR_NOW)['runs'][0]
+        return [(d['kind'], d['pair'], d['step']) for d in run['dispatches']], run['steps'][1]['time']
+
+    def test_a_lone_final_review_step_without_an_id_ties_to_the_pairs_first_half(self):
+        ties, time = self.pair_ties(FINAL_STEP)
+        self.assertEqual(ties, [('final_review', False, 1), ('final_review', True, None)])
+        self.assertIsNotNone(time)
+
+    def test_a_step_carrying_the_pair_halfs_id_is_tied_to_nothing(self):
+        ties, time = self.pair_ties(dict(FINAL_STEP, agent_id='fp'))
+        self.assertEqual(ties, [('final_review', False, None), ('final_review', True, None)])
+        self.assertIsNone(time)
 
     def test_a_fix_checker_on_sonnet_5_6_is_on_its_pin(self):
         self.day = '2026-11-18'  # after every PAST_PINS row

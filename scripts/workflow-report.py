@@ -347,19 +347,26 @@ SCHEMA = {
 }
 
 # List prices, dollars per million tokens: input, output, cache read, 5-minute cache write, 1-hour cache write.
-# From https://platform.claude.com/docs/en/about-claude/pricing, read on 2026-11-08.
+# From https://platform.claude.com/docs/en/about-claude/pricing, read on 2026-12-21.
 PRICES = {
     'claude-fable-5-2': (8.0, 40.0, 0.2, 10.0, 16.0),
     'claude-fable-5-1': (10.0, 50.0, 0.25, 12.5, 20.0),
     'claude-fable-5': (10.0, 50.0, 1.0, 12.5, 20.0),
+    'claude-opus-5-6': (4.0, 20.0, 0.2, 5.0, 8.0),
     'claude-opus-5-5': (4.0, 20.0, 0.2, 5.0, 8.0),
     'claude-opus-5': (5.0, 25.0, 0.5, 6.25, 10.0),
     'claude-opus-4-8': (5.0, 25.0, 0.5, 6.25, 10.0),
+    'claude-sonnet-5-6': (2.0, 10.0, 0.1, 2.5, 4.0),
     'claude-sonnet-5-5': (2.0, 10.0, 0.1, 2.5, 4.0),
     'claude-sonnet-5': (2.0, 10.0, 0.2, 2.5, 4.0),
     'claude-sonnet-4-6': (3.0, 15.0, 0.3, 3.75, 6.0),
     'claude-haiku-5-5': (0.1, 0.5, 0.01, 0.125, 0.2),
     'claude-haiku-4-5': (1.0, 5.0, 0.1, 1.25, 2.0),
+}
+# A model priced by prompt length: the prompt size, in input, cache-read and cache-write tokens, over which a request
+# pays the second prices, laid out as in PRICES. From the same page, read on 2026-12-22.
+LONG_PROMPT = {
+    'claude-haiku-5-5': (100000, (0.5, 2.5, 0.05, 0.625, 1.0)),
 }
 DATE_SUFFIX = re.compile(r'-\d{8}$')
 ADVISOR_MODEL = 'claude-fable-5-1'  # for advisor iterations that name no model
@@ -423,7 +430,8 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-20', "A Full design takes the whole pipeline, and no skill removes an app session's worktree",
             'claude-workflow#97'),
            ('2026-12-20', 'A wave marker counts only as its own line under the task heading', 'claude-workflow#98'),
-           ('2026-12-20', 'Plan pairs end', 'claude-workflow#95'))
+           ('2026-12-20', 'Plan pairs end', 'claude-workflow#95'),
+           ('2026-12-22', 'Opus and Sonnet seats named without a version', 'claude-workflow#101'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -721,10 +729,15 @@ def field(obj, key, kind, default):
 
 def kind_costs(u, model):
     """The list price of each token kind of usage u on model, keyed as TOKENS labels them, or None for a model PRICES
-    lacks. Cache writes are priced by lifetime when u['cache_creation'] splits them, else all at the 5-minute rate."""
-    prices = PRICES.get(DATE_SUFFIX.sub('', model))
+    lacks. Cache writes are priced by lifetime when u['cache_creation'] splits them, else all at the 5-minute rate; a
+    usage whose prompt is over its model's LONG_PROMPT threshold takes that row's prices."""
+    name = DATE_SUFFIX.sub('', model)
+    prices = PRICES.get(name)
     if prices is None:
         return None
+    long_prompt = LONG_PROMPT.get(name)
+    if long_prompt and context_tokens([u]) > long_prompt[0]:
+        prices = long_prompt[1]
     p_input, p_output, p_read, p_5m, p_1h = prices
     split = u.get('cache_creation')
     if isinstance(split, dict):

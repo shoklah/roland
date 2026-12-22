@@ -80,18 +80,18 @@ A kit specializes the workflow for one topic, only on the tasks it fits: it adds
 | Role | Agent | Model | Effort |
 |---|---|---|---|
 | Design and plan | main session | Fable | `medium` |
-| Plan simplify | `plan-simplifier` | Opus 5.5 | `high` |
+| Plan simplify | `plan-simplifier` | Opus | `high` |
 | Plan review | `plan-reviewer` | Fable | `high` |
-| Session running implementation | main session | Opus 5.5 | `medium` |
-| Implementer | `implementer` | Opus 5.5 | `medium` |
-| Implementer when the plan holds the code | `implementer-copy` | Sonnet 5.5 | `medium` |
+| Session running implementation | main session | Opus | `medium` |
+| Implementer | `implementer` | Opus | `medium` |
+| Implementer when the plan holds the code | `implementer-copy` | Sonnet | `medium` |
 | Round 3 from Opus | `implementer-escalated` | Fable | `high` |
-| Task review | `task-reviewer` | Opus 5.5 | `high` |
-| A kit's own review | `kit-reviewer` | Opus 5.5 | `high` |
-| Re-check of listed findings | `fix-checker` | Sonnet 5.5 | `medium` |
+| Task review | `task-reviewer` | Opus | `high` |
+| A kit's own review | `kit-reviewer` | Opus | `high` |
+| Re-check of listed findings | `fix-checker` | Sonnet | `medium` |
 | Sweeps | `sweeper` | Haiku | `medium` |
 | Final review, and the Small path's reviewer | `final-reviewer` | Fable | `high`; `xhigh` in risk areas |
-| The four agents `simplify` launches | `simplifier` | Opus 5.5 | `high` |
+| The four agents `simplify` launches | `simplifier` | Opus | `high` |
 
 ### Fable stages
 
@@ -100,13 +100,13 @@ At task start Claude reads `get_usage`, works out the hours gone (`168 - hours_t
 | Stage | Trigger | Other main sessions | Design and plan | Plan review | Final review | Advisor |
 |---|---|---|---|---|---|---|
 | 1 | None of the below | Owner's choice, Fable allowed | Fable at `medium` | Fable | Fable; `xhigh` in risk areas | Off |
-| 2 | Projected Fable ≥ 100%, and either 24 hours gone or Fable ≥ 25% | Opus 5.5 | Opus 5.5 at `medium` | Opus 5.5 | Opus 5.5; Fable at `xhigh` in risk areas | Off |
-| 3 | Fable ≥ 90% | Opus 5.5 | Opus 5.5 at `medium` | Opus 5.5 | Opus 5.5 at `xhigh` | Off |
-| Out | Fable unavailable | Opus 5.5 | Opus 5.5 at `medium` | Opus 5.5 | Opus 5.5 at `xhigh` | Off |
+| 2 | Projected Fable ≥ 100%, and either 24 hours gone or Fable ≥ 25% | Opus | Opus at `medium` | Opus | Opus; Fable at `xhigh` in risk areas | Off |
+| 3 | Fable ≥ 90% | Opus | Opus at `medium` | Opus | Opus at `xhigh` | Off |
+| Out | Fable unavailable | Opus | Opus at `medium` | Opus | Opus at `xhigh` | Off |
 
-Claude matches its own session's model and effort to the cell for its path, in both directions, with `set_session_model` and `set_session_effort`. Stage 1 Small path work is the owner's choice and gets no switch, and an override the owner gives in words holds for the task. The session running implementation stays on Opus 5.5 at `medium` in every stage.
+Claude matches its own session's model and effort to the cell for its path, in both directions, with `set_session_model` and `set_session_effort`. Stage 1 Small path work is the owner's choice and gets no switch, and an override the owner gives in words holds for the task. The session running implementation stays on Opus at `medium` in every stage.
 
-The all-model limit is watched too, on the same pace: at a projected all-model % of 100 or more (once 24 hours are gone or it is at 25% or more) Claude warns and no new Full path run starts without the owner's OK, and at 90% none starts without it either, while Small and Direct work carries on. Nothing drops to Sonnet on its own: Claude may suggest cuts, and the owner decides. A stage 2, 3 or Out override is an explicit `model: opus` at dispatch on `plan-reviewer`, `final-reviewer` and `implementer-escalated`, with `effort: xhigh` on `final-reviewer` in stage 3 and Out, and `final-reviewer` in a risk area in stages 1 and 2 gets `model: fable` with `effort: xhigh`. `plan-simplifier` isn't in the table: it is pinned to Opus 5.5 at `high` in every stage.
+The all-model limit is watched too, on the same pace: at a projected all-model % of 100 or more (once 24 hours are gone or it is at 25% or more) Claude warns and no new Full path run starts without the owner's OK, and at 90% none starts without it either, while Small and Direct work carries on. Nothing drops to Sonnet on its own: Claude may suggest cuts, and the owner decides. A stage 2, 3 or Out override is an explicit `model: opus` at dispatch on `plan-reviewer`, `final-reviewer` and `implementer-escalated`, with `effort: xhigh` on `final-reviewer` in stage 3 and Out, and `final-reviewer` in a risk area in stages 1 and 2 gets `model: fable` with `effort: xhigh`. `plan-simplifier` isn't in the table: it is pinned to Opus at `high` in every stage.
 
 **Several accounts:** an owner who works on more than one Claude account writes `~/.claude/workflow-accounts.json` once, a JSON object mapping each account's organisation uuid (the `CLAUDE_CODE_ORGANIZATION_UUID` a session on that account sees) to one label. It holds personal data, so it stays out of every repo. The report shows each account by its label, and the file gates the handoff to the other account: at a stopping point, when this account's weekly all-models % is at 90 or the projected-100% warning fires and the file names another organisation, Claude offers `Hand off to other account`. On yes it writes the handoff to the ledger, commits, and prints the brief for the owner to paste into a session they open on the other account in the same worktree, at the brief's model and effort; the successor checks its worktree and branch against the brief before anything else. A 5-hour limit is waited out, never handed off.
 

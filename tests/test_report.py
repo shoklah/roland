@@ -1043,6 +1043,9 @@ class Report(ReportBase):
         self.assertEqual(REPORTER.FABLE_CAP_FROM, FABLE_CAP_FROM)
         self.assertIn({'date': FABLE_CAP_FROM, 'title': 'Context cap at 500K on Fable', 'ref': 'claude-workflow#80'},
                       changes)
+        # and the seats named without a version
+        self.assertIn({'date': '2026-12-22', 'title': 'Opus and Sonnet seats named without a version',
+                       'ref': 'claude-workflow#101'}, changes)
 
     def test_html_page_is_self_contained_and_escaped(self):
         step = {'step': 'final_review', 'counts': {'critical': 0, 'important': 1, 'minor': 0, 'unneeded': 0},
@@ -2475,6 +2478,17 @@ class HealthCheck(HealthRows):
         self.assertEqual(phase_inputs(run)['final_review'], 120000)
         self.assertEqual(data['totals']['scoreboard']['final_review']['tokens']['input'], 70000)
 
+    def test_a_fix_checker_on_sonnet_5_6_is_on_its_pin(self):
+        self.day = '2026-11-18'  # after every PAST_PINS row
+        final = dict(FINAL_STEP, agent_id='fr')
+        fix = {'step': 'final_fix_check', 'counts': {'fixed': 0, 'not_proportionate': 0, 'open': 0}, 'agent_id': 'fc'}
+        rows = self.reviewed('fr', CLEAN, sub_model='claude-opus-5-5', sub_effort='high', subagent_type='final-reviewer',
+                             description='Final review')
+        rows += self.reviewed('fc', 'Verdicts: fixed=0 not_proportionate=0 open=0', sub_model='claude-sonnet-5-6',
+                              sub_effort='medium', subagent_type='fix-checker', description='Fix-check final findings')
+        self.schema2_run([SIMPLIFY_STEP, final, fix], rows, schema=4, date='2026-11-18T12:00:00Z')
+        self.assertEqual(self.health('--agents', self.pins(), '--now', '2026-11-19T12:00:00Z'), ['Health: no problems'])
+
     def test_a_fable_review_that_is_no_pair_is_warned(self):
         fable = {'subagent_type': 'final-reviewer', 'description': 'Final review', 'model': 'fable', 'effort': 'high'}
         cases = {
@@ -3260,13 +3274,14 @@ class HealthCheck(HealthRows):
             ('implementer', '2026-11-12', 'claude-opus-5-5', 'high',
              [prefix + 'implementer ran on claude-opus-5-5/high, pinned opus/medium: Implement Task 1']),
             ('implementer', '2026-11-12', 'claude-opus-5-5', 'medium', ['Health: no problems']),
+            ('implementer', '2026-11-12', 'claude-opus-5-6', 'medium', ['Health: no problems']),
             ('implementer', '2026-11-11', 'claude-fable-5-1', 'high',  # the old pin is a model and effort pair
              [prefix + 'implementer ran on claude-fable-5-1/high, pinned opus/medium: Implement Task 1']),
             ('final-reviewer', '2026-11-11', 'claude-fable-5-1', 'high',
              [prefix + 'final-reviewer ran on claude-fable-5-1/high, pinned opus/high: Final review']),
         )
         for agent, day, model, effort, expected in cases:
-            with self.subTest(agent=agent, day=day, effort=effort):
+            with self.subTest(agent=agent, day=day, model=model, effort=effort):
                 self.tearDown()
                 self.setUp()
                 self.day = day
@@ -4113,6 +4128,34 @@ class HealthCheck(HealthRows):
                                         'run': {'date': '2026-11-05T12:00:00Z', 'project': '/p', 'branch': 'old'},
                                         'session': None, 'step': None, 'skill': None, 'agent': None}],
                           'info': ['Git evidence unavailable for 2 runs']})
+
+    def test_json_prices_the_5_6_models(self):
+        self.session([asst('o', model='claude-opus-5-6', u=usage(None, 1000000, 0), ts=self.ts()),
+                      asst('s', model='claude-sonnet-5-6-20261221', u=usage(None, 1000000, 0), ts=self.ts())],
+                     project='proj')
+        data = self.json()
+        models = data['sessions'][0]['models']
+        self.assertEqual((models['claude-opus-5-6']['cost'], models['claude-sonnet-5-6-20261221']['cost']), (4.0, 2.0))
+        self.assertEqual(self.kinds(data=data).count('unpriced_model'), 0)
+
+    def test_json_prices_a_long_haiku_5_5_prompt_at_its_higher_tier(self):
+        # The prompt counts input, cache reads and cache writes: 100,000 is the base tier, 100,001 the higher one.
+        short = usage(None, 40000, 1000000, cache_write=30000, cache_read=30000)
+        long_ = usage(None, 40001, 1000000, cache_write=30000, cache_read=30000)
+        self.session([asst('a', model='claude-haiku-5-5', u=short, ts=self.ts()),
+                      asst('b', model='claude-haiku-5-5-20261201', u=long_, ts=self.ts())], project='proj')
+        models = self.json()['sessions'][0]['models']
+        base = (40000 * 0.1 + 30000 * 0.125 + 30000 * 0.01) / 1e6 + 0.5
+        high = (40001 * 0.5 + 30000 * 0.625 + 30000 * 0.05) / 1e6 + 2.5
+        self.assertAlmostEqual(models['claude-haiku-5-5']['cost'], base)
+        self.assertAlmostEqual(models['claude-haiku-5-5-20261201']['cost'], high)
+
+    def test_the_long_prompt_tier_keeps_cache_lifetimes_and_only_its_model(self):
+        split = {'ephemeral_5m_input_tokens': 50000, 'ephemeral_1h_input_tokens': 50001}
+        u = dict(usage(None, 0, 0, cache_write=100001), cache_creation=split)
+        self.assertAlmostEqual(REPORTER.kind_costs(u, 'claude-haiku-5-5')['cache_write'],
+                               (50000 * 0.625 + 50001 * 1.0) / 1e6)
+        self.assertAlmostEqual(REPORTER.cost(usage(None, 100001, 0), 'claude-haiku-4-5'), 0.100001)
 
     def test_json_prices_date_suffixed_ids_and_leaves_unknown_models_unpriced(self):
         self.session([asst('h', model='claude-haiku-4-5-20251001', u=usage(None, 1000000, 0), ts=self.ts()),

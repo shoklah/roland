@@ -5,7 +5,7 @@ approve G1 "Owner approves the design" @0,9
 step PS "1b · Plan simplify" "fresh plan-simplifier: spec + plan + repo, one pass" "planning session applies its findings" @0,19
 step B "2 · Plan review" "fresh plan-reviewer: spec + plan + repo, no brainstorm" "one pass" @0,30
 approve G2 "Owner approves the plan" @0,39.5
-step C "3 · New implementation session" "Opus 5.5 medium · subagent-driven-development" "starts from the plan's path only" @0,49.5
+step C "3 · New implementation session" "Opus medium · subagent-driven-development" "starts from the plan's path only" @0,49.5
 step I "4 · Implementer" "implementer, or implementer-copy" "when the plan holds the function bodies" @0,63.4
 step CH "5 · Automated checks, run by the session" "tests · type checks · build · failing-test check" @0,76.4
 step TR "6 · Task review" "fresh task-reviewer" @0,88

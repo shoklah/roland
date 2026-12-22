@@ -179,7 +179,7 @@ class AgentFiles(unittest.TestCase):
     def test_the_readme_names_the_design_and_plan_effort(self):
         text = read('README.md')
         for must in ('| Design and plan | main session | Fable | `medium` |', '| Fable at `medium` |',
-                     '| Opus 5.5 at `medium` |'):
+                     '| Opus at `medium` |'):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 

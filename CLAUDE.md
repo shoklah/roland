@@ -20,7 +20,7 @@
 - Transcript usage counts once per `message.id`, from the row with the most output tokens.
 - A call's context is the input, cache-read and cache-write tokens of its message's largest own iteration, counted once per `message.id` like its spend.
 - A tool call's class comes from `tool_class` alone, and a Bash call is classed by its first command after any leading prefix `BASH_PREFIX` strips, `cd <dir> &&` or `cd <dir>;` included; a tool result counts under its call's class, matched by id within the unit's main transcripts, else under `other`.
-- `PRICES` holds one price per model ID with its date suffix stripped; a model it lacks shows tokens only, with cost `null`.
+- `PRICES` holds one base price per model ID with its date suffix stripped, and a model priced by prompt length also has one `LONG_PROMPT` row, its threshold and second prices, which `kind_costs` applies to each own iteration whose prompt, as `context_tokens` counts it, is over the threshold; a model `PRICES` lacks shows tokens only, with cost `null`.
 - A run that spans a weekly usage reset (its `started` and `date` in different weeks of its account, or, lacking either, points that went down) has `null` points in `run_entry`, and every points sum adds only the known ones; its account is its window's one account, or `original_org`'s for a windowless run or a window with no account rows, and a run whose window holds two accounts takes each account's points from its own readings in the window instead.
 - A run window is `(start, end]` compared as transcript timestamp strings: a time from anywhere else goes through `stamp` first.
 - A definition a script can't import, from a hook or a test, is copied under a `keep them the same` comment naming its source; a copy whose names had to change lists the renames in that comment, and its test compares the source with those renames applied.
@@ -150,3 +150,4 @@
 - The reporter finds the kits repo only through `kit.py list` and `show` under its `--kits`, links resolved, and holds no kit path.
 - Every time `skills_check.py` writes, and every time under `skills_check` in `--json`, is ISO 8601 UTC ending `Z`.
 - Every skill search, update and install goes through one `skills` binary pinned with `npm i -g skills@<version>`, never `npx`, and updated only on the owner's yes; the version is written in `skills/skills-check/SKILL.md`, `README.md` and `public/README.md`, which change together.
+- The rules section, both READMEs and the diagram sources name a model seat by family alone (Opus, Sonnet, Haiku, Fable), as the agents pin aliases; a versioned model ID appears only where the reporter reads one, such as `PRICES`.

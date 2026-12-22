@@ -58,7 +58,8 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               time (kit_search_unloaded), and for a run whose stage was read on or after the stages by pace day it
               warns on a main session on Fable where its stage calls for Opus (stage_model_differs), and on a pinned
               agent's dispatch launched after the lean agent start day a start over START_CAP tokens
-              (agent_start_heavy) or, for an agent of RULES_READERS, no CLAUDE.md read (project_rules_unread);
+              (agent_start_heavy) or, for an agent of RULES_READERS, no CLAUDE.md read (project_rules_unread), unless
+              the run's project holds no root CLAUDE.md today;
               then information lines: the "fixed, not proportionate" counts, archives missing or with another
               Started: time, the runs whose git evidence is unavailable, and over this week's main transcripts the
               inline sweeps and those that went 50 or more calls past the context cap with no handoff
@@ -239,6 +240,8 @@ def category_list():
     return {'version': CATEGORIES['version'], 'rule': CATEGORIES['rule'], 'validity': CATEGORIES['validity'],
             'areas': [{'area': area, 'steps': list(kinds), 'list': CATEGORIES[key]} for area, kinds, key in AREAS]}
 
+FIX_ROUND_SUBJECT = 'fix: address review findings'
+
 SCHEMA = {
     'schema': 'int, record format: 12; a record without it is 1',
     'date': 'ISO 8601 time the run finished',
@@ -273,12 +276,17 @@ SCHEMA = {
     'fix_rounds': 'int',
     'stops': 'int, stops for the owner; the steps marked "stop" say where (schema 10), and a stop with no step that '
              'triggered it stays unmarked, so stops may exceed the marked steps',
-    'final_findings': '{"critical": N, "important": N, "minor": N, "unneeded": N} from the final review',
+    'final_findings': '{"critical": N, "important": N, "minor": N, "unneeded": N}: the count line of the record\'s '
+                      'last final_review step; a run that reviews a late change again records each simplify, final '
+                      'review, fix wave and fix-check as a step',
     'simplify': '{"ran": "agents"|"inline"|"no", "applied": N, "skipped": N}: how simplify ran ("inline" only under '
                 'about 100 changed lines) and its fixes',
     'failing_test': 'list of {"task": N, "result": "passed"|"failed"|"no_tests"|"couldnt_run"|"exempt"}',
     'fix_growth': '{"task_added": N, "task_removed": N, "fix_added": N, "fix_removed": N, "unplanned_files": [paths]}: '
-                  'lines from the tasks\' own commits and from fix-round commits, and new files the plan did not name',
+                  'fix_added and fix_removed are the lines added and removed by the run branch\'s own commits whose '
+                  f'subject starts \'{FIX_ROUND_SUBJECT}\' (the task fix rounds, a wave\'s fix rounds and the final '
+                  'review\'s fix wave), task_added and task_removed those of every other own commit, simplify\'s '
+                  'included, and unplanned_files the new files the plan did not name',
     'steps': 'list of the steps that ran, in order: {"step": ' + '|'.join(f'"{k}"' for k in STEP_KINDS)
              + ', "task": N, "wave": "A" in place of "task" on the wave check (a task_review) and on the wave\'s '
              'fix_check steps, "round": N (0 is the first review, fix-checks are 1 to 3), "agent", "model", "effort" '
@@ -318,7 +326,8 @@ SCHEMA = {
              'implementer Agent call in launch order (a resume is no new step), carries "task", or "wave" in its place '
              'for a wave\'s fix-round implementer, or neither for the final review\'s fix wave, "round": the round it '
              'was launched in, 0 the build and 1 to 3 the fix rounds (absent for a wave merge or the final fix wave), '
-             '"rounds", "agent", "model", "effort" and "agent_id", and no counts ({}), findings or strengths}',
+             '"rounds", "agent", "model", "effort" and "agent_id", and no counts ({}), findings or strengths; a fix the '
+             'session makes itself is no step: its commits count in fix_growth and its fix-check is a step as usual}',
     'waves': 'list of {"wave": "A", "tasks": [N, ...], "conflicts": N}, one per wave in order; absent on a run with no '
              'waves. tasks still counts plan tasks, fix_rounds includes the waves\' rounds and stops counts a wave stop',
     'kits': 'list of {"name", "version", "tasks": [N, ...] the tasks marked with the kit, [] on a Small run where the kit '
@@ -431,7 +440,9 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
             'claude-workflow#97'),
            ('2026-12-20', 'A wave marker counts only as its own line under the task heading', 'claude-workflow#98'),
            ('2026-12-20', 'Plan pairs end', 'claude-workflow#95'),
-           ('2026-12-22', 'Opus and Sonnet seats named without a version', 'claude-workflow#101'))
+           ('2026-12-22', 'Opus and Sonnet seats named without a version', 'claude-workflow#101'),
+           ('2026-12-22', 'A late change is reviewed again, and a re-check counts every listed finding',
+            'claude-workflow#106'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
@@ -450,7 +461,7 @@ PLAN_EFFORT_FROM = CHANGE_DAYS['claude-workflow#67']
 # LEAN_START_FROM, the day agents started lean and read the project rules first, is copied in tests/test_report.py:
 # keep them the same. A dispatch after that day (the day's earlier ones ran before the install) is warned when its
 # start is over START_CAP tokens, or, when its agent is one of RULES_READERS, whose bodies tests/test_workflow_files.py
-# ties, when it read no CLAUDE.md.
+# ties, when it read no CLAUDE.md in a project that has one (lacks_rules).
 LEAN_START_FROM = CHANGE_DAYS['claude-workflow#72']
 START_CAP = 40_000
 RULES_READERS = frozenset({'implementer', 'implementer-copy', 'implementer-escalated', 'task-reviewer', 'final-reviewer',
@@ -499,6 +510,8 @@ MIN_CHUNKS = 3
 # A start_session brief that starts with this hands its run off to the new session, when its result names a session or
 # a proposed task card the owner may start; the new session's first user row holds the brief.
 HANDOFF_MARKER = re.compile(r'^Handoff \d+:')
+# The text of the user row a subagent transcript gets when its session stops the agent.
+INTERRUPTED = '[Request interrupted by user'
 # A ledger line that hands a run off, a leading list marker allowed, and its label; with added_handoffs, copied in
 # hooks/remind-context-cap.py: keep them the same.
 LEDGER_HANDOFF = re.compile(r'^(?:[-*] )?(Handoff \d+):', re.M)
@@ -562,7 +575,6 @@ WORKFLOW_TYPES = ('implementer', 'implementer-copy', 'implementer-escalated', 'f
 SEVERITY = re.compile(r'[#*_\s\d.)-]*(critical|important|minor)\b', re.I)
 NOT_PROPORTIONATE = 'fixed, not proportionate'
 CONVENTIONS = '## Code conventions'
-FIX_ROUND_SUBJECT = 'fix: address review findings'
 WAVE_MERGE_SUBJECT = 'merge: task '  # wave.py merge's commit subject, 'merge: task %d': keep them the same
 FIX_GROWTH_SLACK = 20  # lines; a recorded fix_added is off when it misses git's by more than this and by over 50%
 NOT_FOUND = re.compile(r"Agent type '([^']*)' not found")
@@ -664,7 +676,7 @@ RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
 # Each stage table with its install day, oldest first; the first has none.
 STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED), (PLAN_EFFORT_FROM, RECOMMENDED))
 JSON_VERSION = 1
-CACHE_VERSION = 23
+CACHE_VERSION = 24
 STATE_VERSION = 1
 CACHE_DIR = None  # the parse cache's folder; main sets it from --cache, and leaves it None under --no-cache
 KITS_DIR = None  # the installed kits' folder; main sets it from --kits
@@ -2574,8 +2586,10 @@ def run_spans(projects_root, records, now):
     whose "head" value is any record's head, or None for the transcript's start. So a run a report leaves out still
     ends where its record was written, and a command that mentions the log without a record's "head" or "started"
     value ends nothing. A run whose record write isn't found has no span, and a span ends at now at the latest, since
-    rows after now are ignored. A handed-off run starts no earlier than the last record-writing row in each earlier
-    transcript of its chain_paths, up to that one's handoff, so the window never holds an earlier run's rows.
+    rows after now are ignored. A handed-off run starts no earlier than each row where a span ends that an earlier
+    transcript of its chain_paths holds, as its own row or a fork's copy, up to that one's handoff, so the window never
+    holds an earlier run's rows; a row there that ends no span, such as a draft of the run's own record in a command
+    that names the log, moves no start.
 
     When records share a "started", as a plan and its implementation in one session do, each ends at the first row
     holding that "started" that also holds its own "date" value, if there is one, and starts no earlier than the end
@@ -2592,14 +2606,15 @@ def run_spans(projects_root, records, now):
         return spans
     for path in main_transcripts(projects_root):
         start = None
-        writes[path] = []  # the times of its record-writing rows
+        writes[path] = []  # the times of its rows holding a record's "started" or "head", copied rows included
         for timestamp, kind, command in transcript_events(path)[0]:
             if kind != 'write':
                 continue
             # A record built in a Python dict or an echo "..." string quotes its values with ' or \".
             command = command.replace('\\"', '"').replace("'", '"')
-            for i, written, own_date, started in starts:
-                if written.search(command) and i not in dated:
+            starters = [s for s in starts if s[1].search(command)]
+            for i, _, own_date, started in starters:
+                if i not in dated:
                     span = (path, started, min(timestamp, last))
                     if own_date.search(command):
                         dated.add(i)
@@ -2612,13 +2627,16 @@ def run_spans(projects_root, records, now):
                     spans.setdefault(i, (path, start, min(timestamp, last)))
             if owners:
                 start = timestamp
-                writes[path].append(timestamp)
+            if owners or starters:
+                writes[path].append(min(timestamp, last))
     shared = {}  # the ends of the spans by "started" that share a transcript and a start
+    ends = {end for _, _, end in spans.values()}
     for i, (path, start, end) in spans.items():
         if i in by_start:
             shared.setdefault((path, start), []).append(end)
     for i, (path, start, end) in spans.items():
-        earlier = [t for p, cutoff in chain_paths(path)[:-1] for t in writes.get(p, []) if t <= cutoff]
+        earlier = [t for p, cutoff in chain_paths(path)[:-1] for t in writes.get(p, [])
+                   if t <= cutoff and t in ends]
         earlier += [e for e in shared.get((path, start), []) if e < end] if i in by_start else []
         if earlier:
             spans[i] = (path, max(earlier + ([start] if start else [])), end)
@@ -2653,12 +2671,23 @@ def review_report(subagent_path):
     return cached(subagent_path, 'report', lambda: scan_report(subagent_path))
 
 
+def interrupts(content):
+    """Whether a user message's content is the row a stopped agent's transcript gets, INTERRUPTED alone."""
+    texts = result_texts(content)
+    return len(texts) == 1 and texts[0].startswith(INTERRUPTED)
+
+
 def scan_report(subagent_path):
-    """The input.message of the transcript's last SubagentHandback tool_use, or failing that its last assistant text."""
-    handback, text = None, ''
+    """The input.message of the transcript's last SubagentHandback tool_use, or failing that its last assistant text;
+    with no hand-back, None when its last user or assistant row is the interrupt: the session stopped the agent before
+    it reported, whatever it had said until then."""
+    handback, text, stopped = None, '', False
     for row in read_jsonl(subagent_path, {'skipped': 0}):
         msg = row.get('message')
-        if row.get('type') != 'assistant' or not isinstance(msg, dict):
+        if row.get('type') not in ('user', 'assistant') or not isinstance(msg, dict):
+            continue
+        stopped = row['type'] == 'user' and interrupts(msg.get('content'))
+        if row['type'] == 'user':
             continue
         for block in field(msg, 'content', list, []):
             if not isinstance(block, dict):
@@ -2668,13 +2697,16 @@ def scan_report(subagent_path):
                 handback = message
             elif block.get('type') == 'text' and isinstance(block.get('text'), str):
                 text = block['text']
-    return text if handback is None else handback
+    if handback is not None:
+        return handback
+    return None if stopped else text
 
 
 @functools.lru_cache(maxsize=None)
 def span_reports(path, start, end):
     """(dispatch input, subagent transcript path, report, launch time, agent id, call id) for each dispatch launched in
-    the span, in order; the path and report are None when its subagent transcript isn't there. The agent id is the
+    the span, in order; the path and report are None when its subagent transcript isn't there, and the report alone
+    when the session stopped the agent before it reported (scan_report). The agent id is the
     launch's own, else the subagent transcript's agent-<id>.jsonl name, else None."""
     events, launched = span_events(path, start, end)
     files = subagent_files([main for main, _ in chain_paths(path)])
@@ -2710,16 +2742,17 @@ def agent_ids(launched, files):
 
 @functools.lru_cache(maxsize=None)
 def span_dispatches(path, start, end):
-    """{'inp', 'sub', 'report', 'time', 'id', 'kind', 'pair'} for each dispatch launched in the span, in order: its
-    input, subagent transcript path, report, launch time and agent id as span_reports gives them, its step kind and
-    whether it is a pair's second half."""
+    """{'inp', 'sub', 'report', 'time', 'id', 'kind', 'pair', 'stopped'} for each dispatch launched in the span, in
+    order: its input, subagent transcript path, report, launch time and agent id as span_reports gives them, its step
+    kind, whether it is a pair's second half and whether the session stopped it before it reported, its report None
+    beside a transcript."""
     dispatches, after_final = [], False
     halves = pair_halves(*span_events(path, start, end))
     for inp, sub, report, time, agent_id, call_id in span_reports(path, start, end):
         kind = step_kind(inp, after_final)
         after_final = after_final or kind == 'final_review'
         dispatches.append({'inp': inp, 'sub': sub, 'report': report, 'time': time, 'id': agent_id, 'kind': kind,
-                           'pair': call_id in halves})
+                           'pair': call_id in halves, 'stopped': sub is not None and report is None})
     return dispatches
 
 
@@ -2764,8 +2797,12 @@ def article(word):
 
 
 def old_kind(run, d):
-    """A dispatch's kind as the run's record reads it: an implementer is no step kind before schema 10."""
-    return None if d['kind'] == 'implement' and run['schema'] < 10 else d['kind']
+    """A dispatch's kind as the run's record reads it: an implementer is no step kind before schema 10, and neither
+    is a dispatch of a kind with a count line that the session stopped before it reported, since the record carries
+    the dispatch that replaced it."""
+    if d['kind'] == 'implement' and run['schema'] < 10 or d['stopped'] and d['kind'] in COUNT_LINES:
+        return None
+    return d['kind']
 
 
 def step_ties(run, dispatches):
@@ -2810,7 +2847,7 @@ def tie_steps(run, dispatches):
     ties = ties_by_id(run, dispatches)
     kinds = [s['step'] for s in run['steps']]
     for i, step in enumerate(run['steps']):
-        same = [j for j, d in enumerate(dispatches) if d['kind'] == step['step']]
+        same = [j for j, d in enumerate(dispatches) if old_kind(run, d) == step['step']]
         if step['agent_id'] is None and kinds.count(step['step']) == 1 and len(same) == 1:
             ties[i] = same[0]
     return ties
@@ -2960,17 +2997,19 @@ def missing_required(run, events):
 
 @functools.lru_cache(maxsize=None)
 def lead_in_skills(path, start):
-    """The skill events of the main transcript path up to start, since its last run-log command before start: a run's
-    first turn loads its skill before the session reads the time it records as "started"."""
+    """The skill events of the main transcripts of path's chain up to start, each read up to its cutoff, since the
+    chain's last run-log command before start: a run's first turn loads its skill before the session reads the time
+    it records as "started", and a handoff may come between the two."""
     lead = []
     if start is None:
         return lead
-    for event in transcript_events(path)[0]:
-        if in_window(event[0], None, start):
-            if event[1] == 'write':
-                lead = []
-            elif event[1] == 'skill':
-                lead.append(event)
+    for main, main_end in chain_windows(path, start):
+        for event in transcript_events(main)[0]:
+            if in_window(event[0], None, main_end):
+                if event[1] == 'write':
+                    lead = []
+                elif event[1] == 'skill':
+                    lead.append(event)
     return lead
 
 
@@ -3019,6 +3058,13 @@ def warning(prob, run=None, session=None, label=None):
 
 def texts(warnings):
     return [w['text'] for w in warnings]
+
+
+def lacks_rules(run):
+    """Whether the run's project folder is there and holds no root CLAUDE.md, as read today: its agents had no project
+    rules to read. A folder that is gone tells nothing."""
+    project = field(run, 'project', str, None)
+    return project is not None and os.path.isdir(project) and not os.path.isfile(os.path.join(project, 'CLAUDE.md'))
 
 
 def check_steps(run, dispatches, events, pins):
@@ -3121,6 +3167,7 @@ def check_steps(run, dispatches, events, pins):
     mapped = {'2': '3', '3': 'out'}.get(raw, raw)
     stages = tuple(raw if table is PAST_RECOMMENDED else mapped for table in tables)
     run_day = run['_time'].date().isoformat() if run['_time'] is not None else None
+    no_rules = lacks_rules(run)
     for d, step in zip(dispatches, dispatch_steps(run, dispatches)):
         inp, sub = d['inp'], d['sub']
         agent = inp.get('subagent_type')
@@ -3164,7 +3211,8 @@ def check_steps(run, dispatches, events, pins):
             if start is not None and start > START_CAP:
                 problems.append(problem('agent_start_heavy', f"{agent} started at {start} tokens, over {START_CAP}: "
                                         f"{inp.get('description')}", step=step, agent=agent))
-            if agent in RULES_READERS and not any(os.path.basename(p) == 'CLAUDE.md' for _, p in read_calls(sub)):
+            if (agent in RULES_READERS and not no_rules
+                    and not any(os.path.basename(p) == 'CLAUDE.md' for _, p in read_calls(sub))):
                 problems.append(problem('project_rules_unread', f"{agent} read no CLAUDE.md: {inp.get('description')}",
                                         step=step, agent=agent))
     if run.get('risk_area') is True and run.get('path') == 'small':
@@ -3250,6 +3298,13 @@ def check_kits(run, path, end, dispatches):
     return problems
 
 
+def window_final_report(dispatches):
+    """The report of the window's last final review that is no pair half, or None."""
+    finals = [d['report'] for d in dispatches
+              if d['report'] is not None and d['kind'] == 'final_review' and not d['pair']]
+    return finals[-1] if finals else None
+
+
 def check_run(path, start, end, run, pins):
     """Problems shown by the rows timed in (start, end] of the main transcript path and its subagent transcripts, and
     for a schema 2 run its steps against them and against the agents' pins."""
@@ -3295,12 +3350,18 @@ def check_run(path, start, end, run, pins):
             problems.append(problem('count_line_missing',
                                     f"{label} report has no {name}: line: {d['inp'].get('description')}",
                                     step=step, agent=d['inp'].get('subagent_type')))
-    finals = [findings_line(d['report']) for d in dispatches
-              if d['report'] is not None and d['kind'] == 'final_review' and not d['pair']]
-    if finals and finals[-1] is not None and finals[-1] != run['final_findings']:
+    if run['schema'] >= 4:
+        reviews = [d for d in dispatches if not d['pair']]
+        ties = tie_steps(run, reviews)
+        last = max((i for i, s in enumerate(run['steps']) if s['step'] == 'final_review'), default=None)
+        report = reviews[ties[last]]['report'] if last in ties else None
+    else:
+        report = window_final_report(dispatches)
+    found = findings_line(report) if report is not None else None
+    if found is not None and found != run['final_findings']:
         problems.append(problem('final_findings_differ',
                                 f"record's final_findings {findings_text(run['final_findings'])} differ from the "
-                                f"final review's {findings_text(finals[-1])}", step={'step': 'final_review'}))
+                                f"final review's {findings_text(found)}", step={'step': 'final_review'}))
     unnamed = [inp for inp in agents if inp.get('subagent_type') in UNNAMED_TYPES]
     problems += [problem('named_role_by_general_purpose', f"named role by general-purpose: {inp.get('description')}",
                          agent=inp.get('subagent_type')) for inp in unnamed
@@ -3611,9 +3672,7 @@ def health(projects_root, runs, now, records, pins, spans):
         problems += goal_problems(r)
         problems += plan_pair_problems(r)
         problems += kit_search_problems(r, span)
-        finals = [d['report'] for d in span_dispatches(*span)
-                  if d['report'] is not None and d['kind'] == 'final_review' and not d['pair']] if span else []
-        git_problems, usable = check_git(r, finals[-1] if finals else '')
+        git_problems, usable = check_git(r, (window_final_report(span_dispatches(*span)) if span else None) or '')
         unavailable += usable is False
         own_warns = [warning(p, run=run_ref(r), label=label) for p in problems + git_problems]
         own_info = []

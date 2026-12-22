@@ -934,6 +934,12 @@ class Report(ReportBase):
         for name in ('task_added', 'task_removed', 'fix_added', 'fix_removed', 'unplanned_files'):
             self.assertIn(name, schema['fix_growth'])
 
+    def test_schema_defines_final_findings_fix_growth_and_session_fixes(self):
+        schema = json.loads(self.run_report('--schema'))
+        self.assertIn("the count line of the record's last final_review step", schema['final_findings'])
+        self.assertIn("whose subject starts 'fix: address review findings'", schema['fix_growth'])
+        self.assertIn('a fix the session makes itself is no step', schema['steps'])
+
     def test_run_line_shows_simplify_mode_and_fix_growth(self):
         growth = {'task_added': 40, 'task_removed': 5, 'fix_added': 120, 'fix_removed': 10, 'unplanned_files': []}
         self.records([run_record(branch='feature/grow', simplify={'ran': 'inline', 'applied': 1, 'skipped': 0},
@@ -1501,6 +1507,8 @@ SIMPLIFY_STEP = {'step': 'simplify', 'counts': {'applied': 0, 'skipped': 0}, 'fi
 FINAL_STEP = {'step': 'final_review', 'counts': {'critical': 0, 'important': 0, 'minor': 0, 'unneeded': 0},
               'findings': []}
 CLEAN = 'Findings: critical=0 important=0 minor=0 unneeded=0'
+# The row a stopped subagent's transcript ends with; an agent stopped at a tool call gets the longer one.
+INTERRUPT_ROWS = ('[Request interrupted by user]', '[Request interrupted by user for tool use]')
 ASKS_FOR_CONVENTION = ('### Important\n\n1. The new helper is a convention: record it under `## Code conventions`.\n\n'
                        'Findings: critical=0 important=1 minor=0 unneeded=0')
 AFTER_CUTOVER = {'date': '2026-11-11T00:00:00Z'}  # a run dated on PAIRS_FROM; the test puts its rows past final-reviewer's PAST_PINS row too, so a Fable/high review passes on no other ground
@@ -1585,6 +1593,17 @@ class HealthRows(ReportBase):
         self.subagent(inp.get('subagent_type') or 'general-purpose', rows, project='proj', sid=sid, aid=tid, tid=tid)
         return self.agent(tid, **inp)
 
+    def stopped(self, tid, said=None, resumed=None, sid='sess-1', **inp):
+        """A launched dispatch the session stopped: its subagent transcript holds a tool call, after the text said when
+        given, then an interrupt row, the longer one after said, and then the text resumed when the agent was
+        continued."""
+        content = ([{'type': 'text', 'text': said}] if said else []) + [tool_use('b' + tid, 'Bash', {'command': 'x'})]
+        rows = [asst('r-' + tid, content=content, ts=self.ts()), user([{'type': 'text', 'text': INTERRUPT_ROWS[bool(said)]}], ts=self.ts())]
+        if resumed is not None:
+            rows.append(asst('c-' + tid, content=[{'type': 'text', 'text': resumed}], ts=self.ts()))
+        self.subagent(inp.get('subagent_type') or 'general-purpose', rows, project='proj', sid=sid, aid=tid, tid=tid)
+        return self.agent(tid, **inp)
+
     def pair(self, fable_report=CLEAN, fable_effort='high', between=lambda: [], sid='sess-1'):
         """An Opus final review fr of 70000 input tokens, the rows between() builds once it is written (so their times
         follow its rows), then a Fable one fp of 50000, launched as a final-reviewer with model fable and effort
@@ -1625,7 +1644,12 @@ class HealthCheck(HealthRows):
                 old.append(user([{'type': 'tool_result', 'tool_use_id': f'h{n}', 'content': result}], ts=self.ts()))
         old.append(asst('a3', ts=self.ts()))  # after the handoff: the old session's own row
         self.session(old, project='proj', sid='aaaa')
-        new = [self.briefed('\n'.join(prompt for prompt, _ in calls) if brief is None else brief)]
+        self.last_session('\n'.join(prompt for prompt, _ in calls) if brief is None else brief, started)
+
+    def last_session(self, brief, started):
+        """A session bbbb whose first user row holds brief, that runs the final review and writes the record of the
+        run that started at started, and that record in the log."""
+        new = [self.briefed(brief)]
         new += self.reviewed('fr', 'ok\nFindings: critical=0 important=0 minor=0 unneeded=0 strengths=0', sid='bbbb',
                              subagent_type='final-reviewer', description='Final review')
         new.append(self.record_write('c0ffee01', started=started))
@@ -1804,6 +1828,35 @@ class HealthCheck(HealthRows):
         missing = {r['record']['branch']: r['missing_skills'] for r in self.json()['runs']}
         self.assertEqual(missing, {'one': [], 'two': ['subagent-driven-development']})
 
+    def missing_after_a_handoff(self, old):
+        """The missing skills, by branch, of a Full run r1 that a session bbbb records with a "started" of 10:00:08Z,
+        after every row of old, its handoff predecessor aaaa's rows."""
+        self.session(old, project='proj', sid='aaaa')
+        self.clock = 10
+        new = [self.briefed(), self.simplify()]
+        new += self.agent('fr', subagent_type='final-reviewer', description='Final review')
+        new.append(self.record_write('c0ffee01', started='2026-11-05T10:00:08Z'))
+        self.session(new, project='proj', sid='bbbb')
+        self.records([run_record(branch='r0', head='c0ffee00'),
+                      run_record(branch='r1', head='c0ffee01', schema=2, started='2026-11-05T10:00:08Z',
+                                 steps=[SIMPLIFY_STEP, FINAL_STEP])])
+        return {r['record']['branch']: r['missing_skills'] for r in self.json()['runs']}['r1']
+
+    def test_a_skill_loaded_in_a_handoff_predecessor_before_started_counts(self):
+        # The predecessor loads the skill and hands off; the successor reads the time it records as "started" later.
+        missing = self.missing_after_a_handoff([self.startup(), self.loaded('subagent-driven-development')]
+                                               + self.handoff())
+        self.assertEqual(missing, [])
+        self.assertNotIn('required_skill_missing', self.kinds())
+
+    def test_a_predecessors_skill_before_its_own_log_command_does_not_count(self):
+        old = [self.startup(), self.loaded('subagent-driven-development'), self.record_write('c0ffee00')]
+        self.assertEqual(self.missing_after_a_handoff(old + self.handoff()), ['subagent-driven-development'])
+
+    def test_a_predecessors_skill_after_its_handoff_does_not_count(self):
+        old = [self.startup()] + self.handoff() + [self.loaded('subagent-driven-development')]
+        self.assertEqual(self.missing_after_a_handoff(old), ['subagent-driven-development'])
+
     def test_a_schema_1_run_still_starts_at_the_session_start(self):
         # The same rows without "started": the probe is inside the run, as today.
         self.probe_then_run()
@@ -1968,6 +2021,72 @@ class HealthCheck(HealthRows):
             'WARN: b (2026-11-05): named role by general-purpose: Re-review Task 2 fix round 1',
         ])
 
+    def stopped_then_rerun(self, **stop):
+        """A run whose session stops a final review and a kit review, stop being stopped's said or resumed, then runs
+        simplify and both reviews again, and records one step of each."""
+        rows = [self.startup(), self.simplify()]
+        rows += self.stopped('f0', subagent_type='final-reviewer', description='Final review', **stop)
+        rows += self.stopped('k0', subagent_type='kit-reviewer', description='Kit review', **stop)
+        rows.append(self.simplify())
+        rows += self.reviewed('fr', CLEAN, subagent_type='final-reviewer', description='Final review again')
+        rows += self.reviewed('kr', 'Findings: critical=0 important=0 minor=0', subagent_type='kit-reviewer',
+                              description='Kit review again')
+        rows.append(self.record_write('c0ffee01'))
+        self.session(rows, project='proj')
+        kit = {'step': 'kit_review', 'agent_id': 'kr', 'counts': {'critical': 0, 'important': 0, 'minor': 0},
+               'findings': []}
+        self.records([run_record(head='c0ffee01', path='small', schema=4,
+                                 steps=[SIMPLIFY_STEP, SIMPLIFY_STEP, dict(FINAL_STEP, agent_id='fr'), kit])])
+
+    def test_a_dispatch_stopped_before_its_report_is_no_step_and_misses_no_count_line(self):
+        self.stopped_then_rerun()
+        self.assertEqual(self.health(), ['Health: no problems'])
+        # each keeps its kind, and so its phase and scoreboard row, and is no step
+        [run] = self.json()['runs']
+        self.assertEqual([(d['kind'], d['step']) for d in run['dispatches']],
+                         [('final_review', None), ('kit_review', None), ('final_review', 2), ('kit_review', 3)])
+
+    def test_a_stopped_review_leaves_a_step_without_an_agent_id_tied_to_its_rerun(self):
+        rows = [self.startup(), self.simplify()]
+        rows += self.stopped('f0', subagent_type='final-reviewer', description='Final review')
+        rows.append(self.simplify())
+        rows += self.reviewed('fr', CLEAN, subagent_type='final-reviewer', description='Final review again')
+        rows.append(self.record_write('c0ffee01'))
+        self.session(rows, project='proj')
+        self.records([run_record(head='c0ffee01', path='small', schema=2,
+                                 steps=[SIMPLIFY_STEP, SIMPLIFY_STEP, FINAL_STEP])])
+        self.assertEqual(self.health(), ['Health: no problems'])
+        self.assertEqual([d['step'] for d in self.json()['runs'][0]['dispatches']], [None, 2])
+
+    def test_a_stopped_implementer_is_still_the_step_its_launch_recorded(self):
+        # An implement step has no count line: the record carries one per launch, a stopped one included.
+        rows = [self.startup(), self.loaded('subagent-driven-development')]
+        rows += self.stopped('i0', subagent_type='implementer', description='Implement Task 1')
+        rows += self.reviewed('i1', 'DONE', subagent_type='implementer', description='Implement Task 1 again')
+        rows.append(self.simplify())
+        rows += self.reviewed('fr', CLEAN, subagent_type='final-reviewer', description='Final review')
+        rows.append(self.record_write('c0ffee01'))
+        self.session(rows, project='proj')
+        steps = [{'step': 'implement', 'agent_id': 'i0'}, {'step': 'implement', 'agent_id': 'i1'}, SIMPLIFY_STEP,
+                 dict(FINAL_STEP, agent_id='fr')]
+        self.records([run_record(head='c0ffee01', schema=10, steps=steps)])
+        kinds = self.kinds()
+        self.assertNotIn('step_count_differs', kinds)
+        self.assertNotIn('step_agent_mismatch', kinds)
+        self.assertEqual([d['step'] for d in self.json()['runs'][0]['dispatches']], [0, 1, 3])
+
+    def test_a_dispatch_stopped_after_some_text_is_stopped_all_the_same(self):
+        self.stopped_then_rerun(said='Reading the diff first.')
+        self.assertEqual(self.health(), ['Health: no problems'])
+
+    def test_a_stopped_dispatch_that_was_continued_reports_like_any_other(self):
+        self.stopped_then_rerun(resumed='Looks fine.')
+        self.assertEqual(self.health(), [
+            'WARN: b (2026-11-05): review report has no Findings: line: Final review',
+            'WARN: b (2026-11-05): kit review report has no Findings: line: Kit review',
+            'WARN: b (2026-11-05): record has 1 final_review steps, transcript launched 2',
+            'WARN: b (2026-11-05): record has 1 kit_review steps, transcript launched 2'])
+
     def test_findings_line_is_read_from_the_handback_message(self):
         rows = [self.startup(), self.simplify()]
         rows += self.reviewed('fr', 'Findings: critical=0 important=0 minor=0 unneeded=0',
@@ -2004,6 +2123,97 @@ class HealthCheck(HealthRows):
             "final review's critical=0 important=0 minor=1 unneeded=1",
             'WARN: b (2026-11-05): named role by general-purpose: Fix-check final review findings'])
         self.assertEqual(self.kinds(), ['final_findings_differ', 'named_role_by_general_purpose'])
+
+    def final_step(self, agent_id, **counts):
+        return dict(FINAL_STEP, agent_id=agent_id, counts=dict(FINAL_STEP['counts'], **counts))
+
+    def two_final_reviews(self, second='Findings: critical=0 important=0 minor=1 unneeded=1', command=None):
+        """A session with a final review fr1 reporting important=2, then a late change's fr2 reporting second
+        (minor=1 unneeded=1 by default), each after a simplify, and the record write of c0ffee01 (command when
+        given)."""
+        rows = [self.startup(), self.simplify()]
+        rows += self.reviewed('fr1', 'Findings: critical=0 important=2 minor=0 unneeded=0',
+                              subagent_type='final-reviewer', description='Final review')
+        rows.append(self.simplify())
+        rows += self.reviewed('fr2', second, subagent_type='final-reviewer', description='Final review of the late change')
+        rows.append(self.record_write('c0ffee01', command=command))
+        self.session(rows, project='proj')
+
+    def test_final_findings_are_the_last_final_review_steps(self):
+        steps = [SIMPLIFY_STEP, self.final_step('fr1', important=2), SIMPLIFY_STEP,
+                 self.final_step('fr2', minor=1, unneeded=1)]
+        last = {'critical': 0, 'important': 0, 'minor': 1, 'unneeded': 1}
+        for found, warns in ((last, 0), ({'critical': 0, 'important': 2, 'minor': 0, 'unneeded': 0}, 1),
+                             ({'critical': 0, 'important': 2, 'minor': 1, 'unneeded': 1}, 1)):
+            with self.subTest(found=found):
+                self.tearDown()  # records() appends to the log
+                self.setUp()
+                self.two_final_reviews()
+                self.records([run_record(head='c0ffee01', schema=4, steps=steps, final_findings=found)])
+                self.assertEqual(self.kinds().count('final_findings_differ'), warns)
+
+    def test_records_sharing_a_window_compare_with_their_own_final_review(self):
+        command = ('echo \'{"base": "0000aaaa", "head": "c0ffee01"}\n{"base": "0000aaaa", "head": "c0ffee02"}\' '
+                   '>> "$HOME/.claude/workflow-log.jsonl"')
+        for important, warns in ((2, 0), (1, 1)):
+            with self.subTest(important=important):
+                self.tearDown()  # records() appends to the log
+                self.setUp()
+                self.two_final_reviews('Findings: critical=1 important=0 minor=0 unneeded=0', command)
+                self.records([
+                    run_record(branch='one', head='c0ffee01', schema=4,
+                               final_findings={'critical': 0, 'important': important, 'minor': 0, 'unneeded': 0},
+                               steps=[SIMPLIFY_STEP, self.final_step('fr1', important=2)]),
+                    run_record(branch='two', head='c0ffee02', schema=4,
+                               final_findings={'critical': 1, 'important': 0, 'minor': 0, 'unneeded': 0},
+                               steps=[SIMPLIFY_STEP, self.final_step('fr2', critical=1)])])
+                self.assertEqual(self.kinds().count('final_findings_differ'), warns)
+                differ = [line for line in self.health() if 'final_findings' in line]
+                self.assertEqual(len(differ), warns)
+                for line in differ:
+                    self.assertTrue(line.endswith("differ from the final review's critical=0 important=2 minor=0 "
+                                                  "unneeded=0"), line)
+
+    def one_final_review_run(self, steps):
+        """A session with one final review fr reporting important=1, and a schema 4 record with clean final_findings
+        and steps."""
+        self.schema2_run(steps, self.reviewed('fr', 'Findings: critical=0 important=1 minor=0 unneeded=0',
+                                              subagent_type='final-reviewer', description='Final review'),
+                         loads=(), schema=4)
+
+    def test_an_untied_final_review_step_gets_no_findings_comparison(self):
+        for steps, why in (([SIMPLIFY_STEP, self.final_step('nope')], 'step_agent_unknown'),
+                           ([SIMPLIFY_STEP], 'step_count_differs')):
+            with self.subTest(why=why):
+                self.tearDown()  # records() appends to the log
+                self.setUp()
+                self.one_final_review_run(steps)
+                kinds = self.kinds()
+                self.assertNotIn('final_findings_differ', kinds)
+                self.assertIn(why, kinds)
+
+    def test_a_lone_final_review_step_without_an_id_is_still_compared(self):
+        self.one_final_review_run([SIMPLIFY_STEP, FINAL_STEP])
+        self.assertEqual(self.kinds().count('final_findings_differ'), 1)
+
+    def test_a_record_before_schema_4_compares_with_the_windows_last_final_review(self):
+        self.two_final_reviews()
+        self.records([run_record(head='c0ffee01', schema=3,
+                                 steps=[SIMPLIFY_STEP, FINAL_STEP, SIMPLIFY_STEP, FINAL_STEP],
+                                 final_findings={'critical': 0, 'important': 2, 'minor': 0, 'unneeded': 0})])
+        self.assertEqual(self.kinds().count('final_findings_differ'), 1)
+
+    def test_a_pairs_second_half_is_never_the_compared_final_review(self):
+        rows = [self.startup(), self.simplify()]
+        rows += self.pair(fable_report='Findings: critical=0 important=2 minor=0 unneeded=0')
+        rows.append(self.record_write('c0ffee01'))
+        self.session(rows, project='proj')
+        self.records([run_record(head='c0ffee01', schema=4, steps=[SIMPLIFY_STEP, FINAL_STEP],
+                                 final_findings={'critical': 0, 'important': 1, 'minor': 0, 'unneeded': 0})])
+        self.assertEqual(self.kinds().count('final_findings_differ'), 1)
+        differ = [line for line in self.health() if 'final_findings' in line]
+        self.assertTrue(differ[0].endswith("differ from the final review's critical=0 important=0 minor=0 unneeded=0"),
+                        differ)
 
     def test_not_proportionate_verdicts_are_counted_not_flagged(self):
         rows = [self.startup(), self.simplify()]
@@ -2236,6 +2446,56 @@ class HealthCheck(HealthRows):
         # only the row after the handoff is the old session's
         self.assertEqual(session_a['models']['claude-opus-5-5']['input'], 10)
         self.assertEqual(session_a['context']['calls'], 1)
+
+    def test_a_record_drafted_before_a_handoff_starts_no_run_there(self):
+        # the middle session drafts the record in a file, in a command that names the run log, then hands off
+        started = '2026-11-05T10:00:00Z'
+        fields = f'"base": "0000aaaa", "head": "c0ffee01", "started": "{started}"'
+        old = self.reviewed('im', 'DONE', sid='aaaa', subagent_type='implementer', description='Implement Task 1')
+        self.session(old + self.handoff('Handoff 1: one'), project='proj', sid='aaaa')
+        draft = f"cat > run-record.json <<'EOF'\n{{{fields}}}\nEOF\necho 'next: append it to workflow-log.jsonl'"
+        middle = [self.briefed('Handoff 1: one'),
+                  asst('draft', content=[tool_use('draft', 'Bash', {'command': draft})], ts=self.ts())]
+        # the last session's transcript sorts before the middle one's, so the real write is read first
+        self.session(middle + self.handoff('Handoff 2: two'), project='proj', sid='cccc')
+        self.last_session('Handoff 2: two', started)
+        data = self.json()
+        [run] = data['runs']
+        self.assertEqual([d['agent'] for d in run['dispatches']], ['implementer', 'final-reviewer'])
+        self.assertEqual([d['step'] for d in run['dispatches']], [None, 0])
+        self.assertNotIn('step_agent_unknown', self.kinds(data=data))
+
+    def test_a_handed_off_run_starts_after_a_record_sharing_its_started_in_its_chain(self):
+        # the old session writes the plan's record, which holds the run's "started" and no head, then hands off
+        started, plan_date, full_date = '2026-11-05T10:00:00Z', '2026-11-05T10:30:00Z', '2026-11-05T11:00:00Z'
+        old = self.reviewed('pr', 'ok', sid='aaaa', subagent_type='plan-reviewer', description='Review the plan')
+        old.append(self.record_write('', started=started, date=plan_date))
+        self.session(old + self.handoff(), project='proj', sid='aaaa')
+        new = [self.briefed()]
+        new += self.reviewed('fr', 'ok', sid='bbbb', subagent_type='final-reviewer', description='Final review')
+        self.session(new + [self.record_write('c0ffee01', started=started, date=full_date)], project='proj', sid='bbbb')
+        self.records([plan_record(branch='plan-rec', started=started, date=plan_date),
+                      run_record(branch='full-run', head='c0ffee01', schema=2, started=started, date=full_date,
+                                 steps=[])])
+        agents = {r['record']['branch']: [d['agent'] for d in r['dispatches']] for r in self.json()['runs']}
+        self.assertEqual(agents, {'plan-rec': ['plan-reviewer'], 'full-run': ['final-reviewer']})
+
+    def test_a_handed_off_run_starts_after_a_record_its_forked_predecessor_copied(self):
+        # aaaa writes the plan's record and is forked to cccc, which holds that row as a copy and hands off
+        started, plan_date, full_date = '2026-11-05T10:00:00Z', '2026-11-05T10:30:00Z', '2026-11-05T11:00:00Z'
+        old = self.reviewed('pr', 'ok', sid='aaaa', subagent_type='plan-reviewer', description='Review the plan')
+        old.append(self.record_write('p1a40001', started=started, date=plan_date))
+        old = [dict(row, sessionId='aaaa') for row in old]
+        self.session(old, project='proj', sid='aaaa')
+        self.session(old + self.handoff(sid='cccc'), project='proj', sid='cccc')
+        new = [self.briefed()]
+        new += self.reviewed('fr', 'ok', sid='bbbb', subagent_type='final-reviewer', description='Final review')
+        self.session(new + [self.record_write('c0ffee01', started=started, date=full_date)], project='proj', sid='bbbb')
+        self.records([dict(plan_record(branch='plan-rec', started=started, date=plan_date), head='p1a40001'),
+                      run_record(branch='full-run', head='c0ffee01', schema=2, started=started, date=full_date,
+                                 steps=[])])
+        agents = {r['record']['branch']: [d['agent'] for d in r['dispatches']] for r in self.json()['runs']}
+        self.assertEqual(agents, {'plan-rec': ['plan-reviewer'], 'full-run': ['final-reviewer']})
 
     def test_a_start_session_without_the_marker_joins_no_chain(self):
         self.handed_off([('Implement the plan. Handoff 1: quoted in the text', '(session_id: local_9999, name: n)'),
@@ -3191,6 +3451,27 @@ class HealthCheck(HealthRows):
                     self.assertIn(f'{agent} started at {start} tokens, over 40000: Review', lines)
                 if 'project_rules_unread' in expected:
                     self.assertIn(f'{agent} read no CLAUDE.md: Review', lines)
+
+    def test_rules_unread_is_no_warning_where_the_project_has_no_rules_file(self):
+        # The record's project is read as it is today: with no root CLAUDE.md there, an agent had nothing to read.
+        after = (datetime.date.fromisoformat(LEAN_START_FROM) + datetime.timedelta(days=1)).isoformat()
+        for case, rules, expected in (('no CLAUDE.md', False, []), ('a CLAUDE.md', True, ['project_rules_unread'])):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                self.day = after
+                project = os.path.join(self.root, 'checkout')
+                os.makedirs(project)
+                if rules:
+                    self.write_lines(os.path.join(project, 'CLAUDE.md'), [])
+                rows = [asst('s1', [tool_use('rd', 'Read', {'file_path': project + '/AGENTS.md'})], ts=self.ts()),
+                        asst('s2', [{'type': 'text', 'text': 'No findings.'}], ts=self.ts())]
+                self.subagent('simplifier', rows, project='proj', aid='lx', tid='lx')
+                dispatch = self.agent('lx', subagent_type='simplifier', description='Simplify: reuse')
+                self.schema2_run([SIMPLIFY_STEP], dispatch, started=after + 'T09:00:00Z', date=after + 'T12:00:00Z',
+                                 project=project)
+                args = ('--agents', self.pins(), '--now', after + 'T13:00:00Z')
+                self.assertEqual([k for k in self.kinds(*args) if k == 'project_rules_unread'], expected)
 
     def test_agent_off_pin_follows_the_stage_by_the_day_it_was_read(self):
         # The stage's meaning is the started day's; every dispatch runs on 2026-11-20, past final-reviewer's PAST_PINS row.

@@ -16,7 +16,7 @@ You review work against each checklist the dispatch names. The dispatch prompt n
 - Start no server. If what one checklist needs can't be opened, say exactly what failed and report no findings for that kit only; still judge the other kits' checklists. The session then treats the work as not verified for that kit.
 - Don't change files, including through Bash, and never consult the advisor.
 
-**Re-check:** when the dispatch lists earlier findings of yours to re-check, check only those and raise nothing new. For each, named by the id the dispatch gives it (F7), say fixed or still open, with what you looked at. End a re-check with this line instead of the one below:
+**Re-check:** when the dispatch lists earlier findings of yours to re-check, check only those and raise nothing new. For each, named by the id the dispatch gives it (F7), say fixed or still open, with what you looked at. Give every listed finding its own verdict, even when one fix closes several: a finding that another finding's fix closes is fixed on its own line, never folded into the other. End a re-check with this line instead of the one below; its three numbers add up to the number of findings listed:
 `Verdicts: fixed=N not_proportionate=N open=N`
 
 **Categories:** a copy of `CATEGORIES` in `scripts/workflow-report.py`, version 2; keep them the same. Name the problem, not its fix. A wrong exit code is `error_handling` even when the fix adds a test; a finding is `tests` only when the code is right and its tests are missing or wrong. When two categories still fit, pick the more specific one.

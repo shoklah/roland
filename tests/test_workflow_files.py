@@ -163,6 +163,12 @@ class AgentFiles(unittest.TestCase):
                     self.assertIn(must, body)
                 self.assertLess(body.index('**Strengths:**'), body.index('End your report with this line'))
 
+    def test_section_lets_a_late_change_be_reviewed_again(self):
+        text = read('claude-md/agentic-workflow.md')
+        self.assertIn('A code change made after that re-check, beyond the Direct path, gets `simplify` and a final '
+                      "review again, with its own fix wave and re-check: each is a step of the same record, whose "
+                      "`final_findings` is the last final review's count line.", text)
+
     def test_section_stays_short_and_holds_the_exact_contract(self):
         text = read('claude-md/agentic-workflow.md')
         self.assertLessEqual(len(text.splitlines()), 30)  # About 25 lines.
@@ -242,6 +248,15 @@ class AgentFiles(unittest.TestCase):
             with self.subTest(agent=name):
                 _, body = frontmatter(read(os.path.join('agents', name + '.md')))
                 self.assertIn('by the id the dispatch gives it', body)
+
+    def test_re_checks_give_every_listed_finding_its_own_counted_verdict(self):
+        # A fold ("F6 is resolved by F18") counted once leaves the record's verdicts short of its findings.
+        for name in ('fix-checker', 'kit-reviewer'):
+            with self.subTest(agent=name):
+                _, body = frontmatter(read(os.path.join('agents', name + '.md')))
+                self.assertIn('every listed finding its own verdict, even when one fix closes several', body)
+                self.assertIn('never folded into the other', body)
+                self.assertIn('add up to the number of findings listed', body)
 
     def test_kit_reviewer_reads_each_checklist_the_dispatch_names(self):
         text = read(os.path.join('agents', 'kit-reviewer.md'))

@@ -40,6 +40,8 @@ WRITER_TOOLS = 'Read, Edit, Write, Bash, WebFetch'           # plan-writer
 SWEEPER_TOOLS = ('Read, Bash, WebFetch, WebSearch, mcp__ccd_session_mgmt__list_sessions, '
                  'mcp__ccd_session_mgmt__get_session, mcp__ccd_session_mgmt__search_session_transcripts, '
                  'mcp__ccd_session_mgmt__list_events, mcp__ccd_session_mgmt__get_usage')
+SUMMARISER_TOOLS = ('Read, Edit, Write, Bash, mcp__claude-artifacts__guide, mcp__claude-artifacts__publish_files, '
+                    'mcp__claude-artifacts__get_artifact, mcp__claude-artifacts__list_files')
 
 # Each agent's model, effort, tools and preloaded skills, as the README's model table sets them.
 ROLES = {
@@ -55,6 +57,7 @@ ROLES = {
     'sweeper': ('haiku', 'medium', SWEEPER_TOOLS, None),
     'kit-reviewer': ('opus', 'high', CHECKER_TOOLS, None),
     'plan-writer': ('fable', None, WRITER_TOOLS, [GUIDELINES, 'writing-plans']),
+    'summariser': ('sonnet', 'medium', SUMMARISER_TOOLS, None),
 }
 
 
@@ -102,6 +105,41 @@ class AgentFiles(unittest.TestCase):
                 self.assertTrue(description)
                 self.assertEqual(fields, expected)
                 self.assertTrue(body.strip())
+
+    def test_the_summariser_holds_the_page_contract(self):
+        fields, body = frontmatter(read('agents/summariser.md'))
+        self.assertEqual(fields['omitClaudeMd'], 'true')
+        for must in ('kind:', 'key:', 'record: yes', 'record: no', '<!-- resume -->', '<!-- /resume -->',
+                     'summary.py last', 'summary.py record', 'summary.py records', 'same_account', 'gh pr list --head',
+                     'git -C', 'model:',
+                     'ledger', '-kit/', 'at most four', 'never opens a browser', 'As of', 'Sources',
+                     'nothing to cite', 'target="_blank"', 'rel="noopener"', 'no `<script>`', 'marked as a mockup',
+                     'at least one diagram', "don't turn a plan into a result", 'plain words', 'Resume here',
+                     'Link:', 'Hash:', 'Failed:', "log --first-parent --since='<started>' --until='<date>'", '<main>..<branch>',
+                     'prints nothing or fails', '`--json commits`', "between the run's `<started>` and `<date>`",
+                     '--runs <runs>', "When `read` is `owner`", "can't be read",
+                     'find ~/.claude/workflow-archive/"<ledger name>-kit"', '| head -n 60', 'worktree list',
+                     '/usr/bin/find "<that folder>/.superpowers/sdd" -name progress.md', "'????-??-??-<branch with / as ->*.md'", "that run's own record's `project`",
+                     'an empty `records` list', 'A failed `records` command is not an empty list',
+                     'With no such line it is `sonnet`',
+                     # A page recorded without an artifact.
+                     '`publish: no`, only sometimes, and only with `record: yes`', 'leave out `--link <url>`',
+                     'Unless the dispatch says `publish: no`, call `mcp__claude-artifacts__guide`',
+                     'With `record: yes` and no `publish: no`, look for', 'Unless the dispatch says `publish: no`, publish',
+                     'With `publish: no`, only fix and record again', 'only its `Hash:` line',
+                     # One simple command per call, in the scratchpad: what the narrow allow rules can match.
+                     'is one simple command', 'no loop, no `&&` or `;`, no shell variable, no `$( )` and no `cd`',
+                     'The only pipes are the ones this file shows', 'send several Bash calls in one message',
+                     '`<scratchpad>/summary-<name>-<HHMMSS>`', 'Make no folder by command: Write creates it',
+                     'Only when your instructions name no scratchpad folder, run `mktemp -d`',
+                     # The look comes from the project's own design file, under this file's page rules.
+                     'git -C <project> show <main>:DESIGN.md', 'read `<project>/DESIGN.md` from disk',
+                     'keep a plain, neutral look', 'never mention it on the page or in **Sources**',
+                     'only the colours, the type style, the corner shapes, and light or dark',
+                     'These rules win over `DESIGN.md`', 'No web font', 'strong contrast'):
+            with self.subTest(must=must):
+                self.assertIn(must, body)
+        self.assertLess(body.index('Write the page to `<temp>/index.html`'), body.index('`cp "<screenshot>"'))
 
     def test_rule_readers_match_the_reporter(self):
         reporter = load(REPORTER)
@@ -182,25 +220,46 @@ class AgentFiles(unittest.TestCase):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 
-    def test_section_offers_the_run_and_change_summaries(self):
-        text = read('claude-md/agentic-workflow.md')
-        for must in ('`run-summary` when a Small or Full run finishes, right after its run record is written',
-                     '`change-summary` when a PR of a change merges and it is the change\'s last',
-                     'When more than one summary offer is due at one stopping point, offer only the widest '
-                     '(`change-summary`, then `run-summary`, then `session-summary`) and count the narrower ones '
-                     'as offered; any summary offer restarts session-summary\'s clock'):
+    def test_the_rules_dispatch_the_summariser_after_the_run_record(self):
+        rules = read('claude-md/agentic-workflow.md')
+        for must in ('dispatch `summariser` in the background with `kind: run`, the record\'s key and `record: yes`',
+                     'after the finish has opened its PR when it opens one', 'relay its link',
+                     'since the last summary or offer', "it doesn't restart `session-summary`'s clock"):
             with self.subTest(must=must):
-                self.assertIn(must, text)
-        self.assertNotIn('but not when a run finishes', text)
+                self.assertIn(must, rules)
+        for gone in ('`run-summary` when a Small or Full run finishes', '`change-summary` when a PR of a change merges',
+                     'offer only the widest'):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, rules)
+        self.assertLessEqual(len(rules.splitlines()), 30)
 
-    def test_the_readmes_state_the_widest_summary_rule(self):
+    def test_the_readmes_describe_the_summary_commands(self):
+        sections = []
         for name in ('README.md',):
             text = read(name)
+            rows = {line.split('`')[1]: line for line in text.splitlines() if line.startswith('| `')}
             with self.subTest(readme=name):
-                self.assertIn('When more than one summary is due at one stopping point, only the widest is offered '
-                              '(`change-summary`, then `run-summary`, then `session-summary`), and the narrower ones '
-                              'count as offered. Any summary offer restarts the session summary\'s clock.', text)
-                self.assertNotIn('but not when a run finishes', text)
+                self.assertIn('| Run and change summaries | `summariser` | Sonnet | `medium` |', text)
+                for skill in ('run-summary', 'change-summary'):
+                    self.assertIn('| Never offered: ', rows[skill])
+                self.assertIn('daily scheduled task', rows['summaries-catch-up'])
+                self.assertNotIn('only the widest is offered', text)
+                for must in ('`--summaries`', '`--summary-dir`', '--summary-pages', '`change_summaries`',
+                             '`summary_missing`'):
+                    self.assertIn(must, text)
+                self.assertIn('### The daily summaries task\n', text)
+                section = text.split('### The daily summaries task\n')[1].split('\n## ')[0]
+                for must in ('/summaries-catch-up', 'summary.py', 'gh pr list', 'you add them yourself',
+                             'dated from this version on', 'On Windows', ':DESIGN.md'):
+                    self.assertIn(must, section)
+                rules = json.loads(section.split('```json\n')[1].split('```')[0])['permissions']['allow']
+                tools = [tool for tool in SUMMARISER_TOOLS.split(', ') if tool.startswith('mcp__')]
+                self.assertEqual([tool for tool in tools if tool not in rules], [])
+                # Each can write anywhere behind a wildcard: git through --output=, cp and mktemp by their arguments.
+                wide = re.compile(r'Bash\((git\b.*\*|cp\b|mktemp\b|\*)|(Bash|Edit|Write)$')
+                self.assertEqual([rule for rule in rules if wide.match(rule)], [])
+                sections.append(section)
+        self.assertEqual(sections[0], sections[-1])
 
     def test_the_readme_names_the_design_and_plan_effort(self):
         text = read('README.md')
@@ -373,27 +432,26 @@ class AgentFiles(unittest.TestCase):
                 self.assertIn(must, body)
 
     def test_summary_skills_hold_the_contract(self):
-        shared = ['private artifact', 'linked to the current session', 'sweeper', 'workflow-log.jsonl', 'ledger',
-                  'git log', 'gh pr list --head', 'no run record', '`path`', '`project`']
-        own = {'run-summary': ['branch', 'Resume here', 'Copy', 'screenshot', 'marked as a mockup',
-                               'at least one diagram', 'guide', 'plain words', 'review findings'],
-               'change-summary': ['spec', 'every record', 'went', 'what the design decided', 'task left',
-                                  '~/.claude/skills/run-summary/SKILL.md']}
+        shared = ['`summariser`', 'record: yes']
+        typed = ['record: no', 'relay the link', 'never write the page yourself', 'no run record']
+        own = {'run-summary': typed + ['kind: run', '`date`, `project` and `branch`', 'linked to the current session',
+                                       'the folder the run worked in', 'whose `archive` is that ledger', 'by file name',
+                                       'by its `Started:` line', 'only when nothing but a branch is known'],
+               'change-summary': typed + ['kind: change', '`spec`'],
+               'summaries-catch-up': ['summary.py due', 'get_usage', '90%', 'at most five at once', 'changes first',
+                                      'Failed:']}
+        runs_when = {'run-summary': 'Runs only when the owner types', 'change-summary': 'Runs only when the owner types',
+                     'summaries-catch-up': 'daily scheduled task'}
         for name, musts in own.items():
             fields, body = frontmatter(read(f'skills/{name}/SKILL.md'))
             with self.subTest(skill=name):
                 self.assertEqual(fields['name'], name)
                 self.assertNotIn('disable-model-invocation', fields)
-                self.assertIn('Runs only when the owner types', fields['description'])
+                self.assertIn(runs_when[name], fields['description'])
+                self.assertNotIn('## What the page contains', body)  # the page rules live in the agent
             for must in shared + musts:
                 with self.subTest(skill=name, must=must):
                     self.assertIn(must, body)
-        run_body = read('skills/run-summary/SKILL.md')
-        change_body = read('skills/change-summary/SKILL.md')
-        for heading in ('What the page contains', 'Rules', 'Finish'):
-            with self.subTest(heading=heading):
-                self.assertIn(f'\n## {heading}\n', run_body)
-                self.assertIn(f'**{heading}**', change_body)
 
     def test_the_readmes_pin_the_skills_command(self):
         for name in ('README.md',):

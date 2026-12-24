@@ -39,6 +39,7 @@ STAGES_BY_PACE_FROM = '2026-11-17'  # CHANGE_DAYS['claude-workflow#57'] in scrip
 PLAN_EFFORT_FROM = '2026-11-23'  # CHANGE_DAYS['claude-workflow#67'] in scripts/workflow-report.py: keep them the same.
 LEAN_START_FROM = '2026-11-29'  # CHANGE_DAYS['claude-workflow#72'] in scripts/workflow-report.py: keep them the same.
 FABLE_CAP_FROM = '2026-12-03'  # CHANGE_DAYS['claude-workflow#80'] in scripts/workflow-report.py: keep them the same.
+SUMMARIES_FROM = '2026-12-23'  # CHANGE_DAYS['claude-workflow#110'] in scripts/workflow-report.py: keep them the same.
 
 
 # Copied from scripts/workflow-report.py's unit_key, so the tests compute keys apart from the script: keep them the same.
@@ -256,7 +257,7 @@ class ReportBase(unittest.TestCase):
 
     def report_args(self, *args):
         # No test reads the real ~/.claude/agents, export stamp, cache, backfill, account labels, replay root, skills
-        # lock, skills check files or kits; a test's own option comes later and wins.
+        # lock, skills check files, kits or summaries; a test's own option comes later and wins.
         return [PYTHON, '-I', SCRIPT, '--projects', self.projects, '--log', self.log, '--now', NOW,
                 '--agents', os.path.join(self.root, 'no agents'), '--export-stamp', os.path.join(self.root, 'no stamp'),
                 '--cache', os.path.join(self.root, 'cache'), '--backfill', self.backfill_path,
@@ -264,7 +265,9 @@ class ReportBase(unittest.TestCase):
                 '--skill-lock', os.path.join(self.root, 'skill-lock.json'),
                 '--skills-check-last', os.path.join(self.root, 'skills-check-last.json'),
                 '--skills-check-searches', os.path.join(self.root, 'skills-check-searches.jsonl'),
-                '--kits', os.path.join(self.root, 'no kits'), *args]
+                '--kits', os.path.join(self.root, 'no kits'),
+                '--summaries', os.path.join(self.root, 'summaries.jsonl'),
+                '--summary-dir', os.path.join(self.root, 'pages'), *args]
 
     def report_process(self, *args, env=CLEAN_ENV):
         return subprocess.run(self.report_args(*args), capture_output=True, text=True, encoding='utf-8', env=env,
@@ -1025,8 +1028,8 @@ class Report(ReportBase):
     def test_json_has_its_version_and_top_level_keys(self):
         data = self.json()
         self.assertEqual(data['version'], 1)
-        self.assertEqual(sorted(data), ['accounts', 'categories', 'changes', 'generated', 'now', 'runs', 'sessions',
-                                        'since', 'skills_check', 'stage_table', 'totals', 'version'])
+        self.assertEqual(sorted(data), ['accounts', 'categories', 'change_summaries', 'changes', 'generated', 'now',
+                                        'runs', 'sessions', 'since', 'skills_check', 'stage_table', 'totals', 'version'])
         self.assertEqual(sorted(data['totals']),
                          ['advisor', 'context', 'context_caps', 'health', 'models', 'offers', 'run_time', 'scoreboard', 'skills',
                           'usage', 'weeks'])
@@ -1058,6 +1061,9 @@ class Report(ReportBase):
         # and the seats named without a version
         self.assertIn({'date': '2026-12-22', 'title': 'Opus and Sonnet seats named without a version',
                        'ref': 'claude-workflow#101'}, changes)
+        # and the recorded summaries'
+        self.assertIn({'date': SUMMARIES_FROM, 'title': 'Every run and change gets a recorded summary',
+                       'ref': 'claude-workflow#110'}, changes)
 
     def test_html_page_is_self_contained_and_escaped(self):
         step = {'step': 'final_review', 'counts': {'critical': 0, 'important': 1, 'minor': 0, 'unneeded': 0},
@@ -2775,14 +2781,15 @@ class HealthCheck(HealthRows):
 
     def pins(self, skills=False, final='opus', plan=False):
         """A fixture agents folder: final-reviewer pinned final/high, fix-checker sonnet/medium and implementer
-        opus/medium, simplifier opus/high, and plan-reviewer fable/high and plan-writer fable with no effort, as
+        opus/medium, simplifier opus/high, summariser sonnet/medium, and plan-reviewer fable/high and plan-writer fable with no effort, as
         agents/plan-writer.md pins it, when plan is true, listing their skills only when skills is true."""
         folder = os.path.join(self.root, 'agents')
         os.makedirs(folder, exist_ok=True)
         agents = (('final-reviewer', final, 'high', ['andrej-karpathy-skills:karpathy-guidelines']),
                   ('fix-checker', 'sonnet', 'medium', []),
                   ('implementer', 'opus', 'medium', []),
-                  ('simplifier', 'opus', 'high', []))
+                  ('simplifier', 'opus', 'high', []),
+                  ('summariser', 'sonnet', 'medium', []))
         planners = (('plan-reviewer', 'fable', 'high', []), ('plan-writer', 'fable', None, []))
         for name, model, effort, listed in agents + (planners if plan else ()):
             lines = ['---', f'name: {name}', 'description: d', f'model: {model}']
@@ -3696,6 +3703,26 @@ class HealthCheck(HealthRows):
                 args = ('--agents', self.pins(final='fable'), '--now', '2026-11-20T12:00:00Z')
                 self.assertEqual(self.health(*args), expected)
                 self.assertEqual(self.kinds(*args), ['agent_off_pin'] if expected[0].startswith('WARN') else [])
+
+    def test_the_summarisers_haiku_seat_passes_up_to_the_day_it_moved_to_sonnet(self):
+        # PAST_PINS: the summariser was haiku/medium up to and on 2026-12-23.
+        prefix = 'WARN: b (2026-12-24): '
+        cases = (
+            ('2026-12-23', 'claude-haiku-5-5', ['Health: no problems']),
+            ('2026-12-24', 'claude-haiku-5-5',
+             [prefix + 'summariser ran on claude-haiku-5-5/medium, pinned sonnet/medium: Summary']),
+            ('2026-12-24', 'claude-sonnet-5-6', ['Health: no problems']),
+        )
+        for day, model, expected in cases:
+            with self.subTest(day=day, model=model):
+                self.tearDown()
+                self.setUp()
+                self.day = day
+                rows = self.reviewed('su', 'Link: https://claude.ai/artifact/x', sub_model=model, sub_effort='medium',
+                                     subagent_type='summariser', description='Summary')
+                rows += self.agent('fr', subagent_type='final-reviewer', description='Final review')
+                self.schema2_run([SIMPLIFY_STEP, FINAL_STEP], rows, date='2026-12-24T12:00:00Z')
+                self.assertEqual(self.health('--agents', self.pins(), '--now', '2026-12-25T11:00:00Z'), expected)
 
     def test_a_risk_area_small_run_is_warned(self):
         self.final_run(path='small', risk_area=True)
@@ -6513,6 +6540,178 @@ class KitSearchHealth(HealthRows):
         script = load(os.path.join(SCRIPTS_DIR, 'skills_check.py'))
         self.assertEqual(inspect.getsource(REPORTER.kit_folders),
                          '@functools.lru_cache(maxsize=None)\n' + inspect.getsource(script.kit_folders))
+
+
+def run_summary(digit='a', written='2026-11-06T10:00:00Z', record=None, **over):
+    """A summary.py side-file line for record's run, run_record's by default, its hash digit 64 times."""
+    record = record or run_record()
+    line = {'kind': 'run', 'key': {k: record[k] for k in ('date', 'project', 'branch')},
+            'link': 'https://claude.ai/artifact/' + digit, 'hash': digit * 64, 'bytes': 12, 'written_at': written,
+            'model': 'claude-haiku-4-5', 'account': '0123456789abcdef'}
+    return dict(line, **over)
+
+
+def summary_ref(line):
+    """What --json gives of a side-file line."""
+    return {k: line[k] for k in ('link', 'hash', 'bytes', 'written_at')}
+
+
+class SummariesExport(ReportBase):
+    SPEC = {'project': '/p', 'path': 'docs/a.md'}
+
+    def summaries(self, lines):
+        self.write_lines(os.path.join(self.root, 'summaries.jsonl'), lines)
+
+    def page(self, name, data, folder='pages'):
+        os.makedirs(os.path.join(self.root, folder), exist_ok=True)
+        with open(os.path.join(self.root, folder, name + '.html'), 'wb') as f:
+            f.write(data)
+
+    def pages(self, *hashes):
+        return json.loads(self.run_report('--summary-pages', *hashes))
+
+    def test_a_run_entry_carries_its_newest_summary(self):
+        self.records([run_record(path='small')])
+        newest = run_summary('b', '2026-11-06T11:00:00Z')
+        self.summaries([run_summary('a'), newest, run_summary('c', '2026-11-06T09:00:00Z')])
+        self.assertEqual(self.json()['runs'][0]['summary'], summary_ref(newest))
+
+    def test_a_summary_with_no_artifact_has_a_null_link(self):
+        self.records([run_record()])
+        line = run_summary(link=None)
+        self.summaries([line])
+        self.assertEqual(self.json()['runs'][0]['summary'], summary_ref(line))
+
+    def test_a_run_with_no_line_and_a_plan_record_have_a_null_summary(self):
+        plan = plan_record(branch='plan')
+        self.records([run_record(branch='none'), plan])
+        self.summaries([run_summary(), run_summary(record=plan)])
+        self.assertEqual([r['summary'] for r in self.json()['runs']], [None, None])
+
+    def test_change_summaries_lists_the_newest_per_spec(self):
+        self.assertEqual(self.json()['change_summaries'], [])
+        other = {'project': '/p', 'path': 'docs/b.md'}
+        b = run_summary('b', kind='change', key={'spec': other})
+        newest = run_summary('c', '2026-11-06T11:00:00Z', kind='change', key={'spec': self.SPEC})
+        self.summaries([b, run_summary('a', kind='change', key={'spec': self.SPEC}), newest, run_summary('d')])
+        self.assertEqual(self.json()['change_summaries'],
+                         [{'spec': self.SPEC, **summary_ref(newest)}, {'spec': other, **summary_ref(b)}])
+
+    def test_malformed_summary_lines_are_skipped(self):
+        self.records([run_record()])
+        good, late = run_summary('b'), '2026-11-06T11:00:00Z'
+        no_link = run_summary('a', late)
+        del no_link['link']
+        self.summaries([good, '[1]', no_link, run_summary('a', late, kind='session'),
+                        run_summary('a', late, hash='abc'), run_summary('a', 'soon'), run_summary('a', late, bytes='12'),
+                        run_summary('a', late, key={'date': run_record()['date'], 'project': '/p'})])
+        data = self.json()
+        self.assertEqual((data['runs'][0]['summary'], data['change_summaries']), (summary_ref(good), []))
+        self.assertIn('Malformed lines: skipped=7', self.run_report())
+
+    def test_a_new_summary_marks_its_run_changed_for_changed_since(self):
+        self.records([run_record(), run_record(branch='other')])
+        first = self.json('--changed-since', '0')
+        self.assertEqual(len(first['runs']), 2)
+        self.summaries([run_summary()])
+        second = self.json('--changed-since', first['cursor'])
+        self.assertEqual([r['record']['branch'] for r in second['runs']], ['b'])
+
+    def test_change_summaries_is_whole_in_an_incremental_export(self):
+        line = run_summary(kind='change', key={'spec': self.SPEC})
+        self.summaries([line])
+        cursor = self.json('--changed-since', '0')['cursor']
+        self.assertEqual(self.json('--changed-since', cursor)['change_summaries'],
+                         [{'spec': self.SPEC, **summary_ref(line)}])
+
+    def test_the_cache_never_changes_the_summaries(self):
+        self.records([run_record()])
+        self.summaries([run_summary(), run_summary(kind='change', key={'spec': self.SPEC})])
+        cached, plain = self.json(), self.json('--no-cache')
+        self.assertIsNotNone(cached['runs'][0]['summary'])
+        for data in (cached, plain):
+            data.pop('generated')
+        self.assertEqual(cached, plain)
+
+    def test_summary_pages_prints_the_known_pages(self):
+        # summary.py writes a page in text mode, so with \r\n on Windows: it is given back as the text it hashed.
+        self.page('a' * 64, '<p>é</p>\r\n<p>b</p>\r\n'.encode('utf-8'))
+        self.page('c' * 64, b'\xff')  # not UTF-8, so no page summary.py kept
+        self.assertEqual(self.pages('a' * 64, 'b' * 64, 'c' * 64), {'pages': {'a' * 64: '<p>é</p>\n<p>b</p>\n'}})
+        self.assertEqual(self.pages('b' * 64), {'pages': {}})
+
+    def test_summary_pages_leaves_out_what_is_not_a_hash(self):
+        self.page('x', b'secret', folder='')
+        for name in ('A' * 64, 'a' * 63):
+            self.page(name, b'secret')
+        self.assertEqual(self.pages('../x', 'A' * 64, 'a' * 63), {'pages': {}})
+
+    def test_summary_pages_writes_nothing_and_moves_no_cursor(self):
+        self.page('a' * 64, b'page')
+        self.session([asst('one')])
+        self.json('--changed-since', '0')
+        self.session([asst('two')], sid='sess-2')  # a mode that reads transcripts would cache it
+
+        def files():
+            found = {}
+            for folder, _, names in os.walk(self.root):
+                for name in names:
+                    with open(os.path.join(folder, name), 'rb') as f:
+                        found[os.path.join(folder, name)] = f.read()
+            return found
+        before = files()
+        self.assertEqual(self.pages('a' * 64), {'pages': {'a' * 64: 'page'}})
+        self.assertEqual(files(), before)
+
+    def test_summary_pages_refuses_another_mode(self):
+        for mode in (('--json',), ('--goals',), ('--changed-since', '0')):
+            with self.subTest(mode):
+                p = self.report_process(*mode, '--summary-pages', 'a' * 64)
+                self.assertEqual((p.returncode, p.stdout), (2, ''))
+                self.assertNotIn('unrecognized', p.stderr)
+
+
+class SummaryHealth(HealthRows):
+    INSTALLED = datetime.datetime.fromisoformat(SUMMARIES_FROM + 'T12:00:00')
+
+    def missing(self, age, start=INSTALLED, summary=False, **over):
+        """The summary_missing texts of a run finished at start, read age later."""
+        record = run_record(date=start.isoformat() + 'Z', **over)
+        self.records([record])
+        if summary:
+            self.write_lines(os.path.join(self.root, 'summaries.jsonl'),
+                             [run_summary(record=record)])
+        data = self.json('--now', (start + age).isoformat() + 'Z')
+        found = [w for w in data['totals']['health']['warnings'] if w['kind'] == 'summary_missing']
+        self.assertEqual(found, [w for w in data['runs'][0]['warnings'] if w['kind'] == 'summary_missing'])
+        lines = self.health('--now', (start + age).isoformat() + 'Z')
+        self.assertEqual([line for line in lines if 'summary' in line], [w['text'] for w in found])
+        return [w['text'] for w in found]
+
+    def test_a_run_two_days_old_with_no_summary_warns(self):
+        self.assertEqual(self.missing(datetime.timedelta(days=2)),
+                         [f'WARN: b ({self.INSTALLED.date()}): no client summary recorded'])
+
+    def test_a_run_under_two_days_old_does_not_warn(self):
+        self.assertEqual(self.missing(datetime.timedelta(days=2, seconds=-1)), [])
+
+    def test_a_run_before_the_install_day_does_not_warn(self):
+        self.assertEqual(self.missing(datetime.timedelta(days=3), self.INSTALLED - datetime.timedelta(days=1)), [])
+
+    def test_a_run_with_a_summary_and_a_plan_record_do_not_warn(self):
+        for over in ({'summary': True}, {'path': 'plan'}):
+            with self.subTest(over):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.missing(datetime.timedelta(days=3), **over), [])
+
+    def test_a_run_whose_key_can_hold_no_summary_does_not_warn(self):
+        good = run_record(date=self.INSTALLED.isoformat() + 'Z')
+        self.records([dict(good, branch=''), {k: v for k, v in good.items() if k != 'branch'}, dict(good, branch=None),
+                      dict(good, project=''), good])
+        data = self.json('--now', (self.INSTALLED + datetime.timedelta(days=3)).isoformat() + 'Z')
+        self.assertEqual([[w['text'] for w in run['warnings'] if w['kind'] == 'summary_missing'] for run in data['runs']],
+                         [[], [], [], [], [f'WARN: b ({self.INSTALLED.date()}): no client summary recorded']])
 
 
 class WindowsPaths(unittest.TestCase):

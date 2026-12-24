@@ -4,7 +4,9 @@
 Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--agents DIR] [--export-stamp FILE]
                           [--cache DIR] [--no-cache] [--backfill FILE] [--accounts FILE] [--replay DIR]
                           [--skill-lock FILE] [--skills-check-last FILE] [--skills-check-searches FILE] [--kits DIR]
-                          [--brief | --health | --schema | --json | --goals | --html [FILE]]
+                          [--summaries FILE] [--summary-dir DIR]
+                          [--brief | --health | --schema | --json | --goals | --summary-pages HASH [HASH ...] |
+                           --html [FILE]]
                           [--changed-since CURSOR] [--now ISO]
 
   --projects  transcript tree (default ~/.claude/projects)
@@ -27,6 +29,10 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               skills_check.py search-record appends them (default ~/.claude/skills-check-searches.jsonl)
   --kits      the installed kits, reached through kit.py, whose folders tell --health the kits repo
               (default ~/.claude/kits)
+  --summaries  the recorded client summaries, one JSON object per line, as summary.py record appends them; the
+              newest line of a run or change wins (default ~/.claude/workflow-summaries.jsonl)
+  --summary-dir  the kept client summary pages, each named by its hash
+              (default ~/.claude/workflow-archive/summaries)
   --cache     the parse cache and the export state (default ~/.claude/workflow-report-cache); files are written
               atomically and hold personal data
   --no-cache  read and write no cache; the output is the same
@@ -55,11 +61,12 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               implementers, warning on each untied one like other steps, for schema 12 plan records whose spec
               project is the kits repo (its checkout holds a --kits kit's folder) a missing kit_search
               (kit_search_missing) or one, other than "not a new kit", with no skills-check load at or before its
-              time (kit_search_unloaded), and for a run whose stage was read on or after the stages by pace day it
-              warns on a main session on Fable where its stage calls for Opus (stage_model_differs), and on a pinned
-              agent's dispatch launched after the lean agent start day a start over START_CAP tokens
-              (agent_start_heavy) or, for an agent of RULES_READERS, no CLAUDE.md read (project_rules_unread), unless
-              the run's project holds no root CLAUDE.md today;
+              time (kit_search_unloaded), for a Small or Full record dated on or after the summaries' install day and
+              2 or more days before --now no recorded client summary (summary_missing), and for a run whose stage was
+              read on or after the stages by pace day it warns on a main session on Fable where its stage calls for
+              Opus (stage_model_differs), and on a pinned agent's dispatch launched after the lean agent start day a
+              start over START_CAP tokens (agent_start_heavy) or, for an agent of RULES_READERS, no CLAUDE.md read
+              (project_rules_unread), unless the run's project holds no root CLAUDE.md today;
               then information lines: the "fixed, not proportionate" counts, archives missing or with another
               Started: time, the runs whose git evidence is unavailable, and over this week's main transcripts the
               inline sweeps and those that went 50 or more calls past the context cap with no handoff
@@ -76,17 +83,19 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               a malformed value reads as null, [] for a list, an entry with no name dropped),
               "accounts" (each account any transcript row belongs to, oldest first: its key, label, newest reading's
               plan name, whether that reading has a Fable limit, null with no reading, and its first and last row
-              times), "runs" (each record in range as written, its headline, spec,
-              goal and kit_check_runs, its window and what the window,
-              over a handed-off run's whole chain of transcripts, shows: dispatches, skills, refusals, models, tokens
-              and cost, advisor, its spend by phase, its main calls' context (with context.handoff_to, the key of the
-              session handed off to, and context.by_group, the same facts per cap group), tool-result characters by
-              call class and
-              inline and delegated sweeps (counts, and sweep_list in time order), its WARN and information lines,
-              later fix commits), "sessions" (each main transcript's rows in range outside its run windows, with
-              their models, advisor, spend by phase, main calls' context, tool-result characters and sweeps (with
-              sweep_list), and its start, end and project over the whole transcript, whether it is a replay session
-              (replay), and its slash commands, never split by run windows, by name and time, never their
+              times), "change_summaries" (each change's newest client summary, by spec: its "spec", "link" (null for
+              a page with no artifact), "hash", "bytes" and "written_at", [] with none, whole in every export),
+              "runs" (each record in range as written, its headline, spec, goal and kit_check_runs, its newest client
+              summary (summary: the same link, hash, bytes and written_at, null on a plan record or with none), its
+              window and what the window, over a handed-off run's whole chain of transcripts, shows: dispatches,
+              skills, refusals, models, tokens and cost, advisor, its spend by phase, its main calls' context (with
+              context.handoff_to, the key of the session handed off to, and context.by_group, the same facts per cap
+              group), tool-result characters by call class and inline and delegated sweeps (counts, and sweep_list in
+              time order), its WARN and information lines, later fix commits), "sessions" (each main transcript's rows
+              in range outside its run windows, with their models, advisor, spend by phase, main calls' context,
+              tool-result characters and sweeps (with sweep_list), and its start, end and project over the whole
+              transcript, whether it is a replay session (replay), and its slash commands, never split by run windows,
+              by name and time, never their
               arguments, and who started it (started_by: the starter's key and started or handoff), its goal (its
               last plain "Goal:" line naming one slug or none, else its brief's, else its newest held record's; null
               for none) and spec (its newest held record's, else the record-named spec it last wrote, else its
@@ -114,6 +123,9 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
   --goals     one line per known goal, newest first: the goal, the last day it was used and how many sessions and
               records name it, from every record in the log and every goal line in every main transcript, all time,
               or "Goals: none"
+  --summary-pages HASH [HASH ...]  print {"pages": {hash: html}}, the kept page of each hash --summary-dir holds; a
+              value that is not 64 lower-case hex, or a page that is missing or unreadable, is left out. It reads no
+              transcripts and writes nothing
   --changed-since CURSOR  with --json: print only the runs and sessions whose entry changed since the export that
               gave CURSOR, the keys removed since, and a new cursor; 0 or an unknown cursor exports everything; refused
               with --since or --no-cache
@@ -444,13 +456,15 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-22', 'A late change is reviewed again, and a re-check counts every listed finding',
             'claude-workflow#106'),
            ('2026-12-22', 'Run and change summaries offered', 'claude-workflow#108'),
-           ('2026-12-22', 'Only the widest due summary is offered', 'claude-workflow#109'))
+           ('2026-12-22', 'Only the widest due summary is offered', 'claude-workflow#109'),
+           ('2026-12-23', 'Every run and change gets a recorded summary', 'claude-workflow#110'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
 # day passes on the old pin too, since the check reads today's pins. A row is never removed.
 PAST_PINS = {'final-reviewer': [(CHANGE_DAYS['claude-workflow#22'], 'fable', 'high'),
                                 (CHANGE_DAYS['claude-workflow#49'], 'opus', 'high')],
-             'implementer': [(CHANGE_DAYS['claude-workflow#28'], 'opus', 'high')]}
+             'implementer': [(CHANGE_DAYS['claude-workflow#28'], 'opus', 'high')],
+             'summariser': [(CHANGE_DAYS['claude-workflow#110'], 'haiku', 'medium')]}
 # CAP_OFFER_FROM, the day the context cap hook was installed, is copied in tests/test_report.py, whose
 # test_json_exports_the_dated_workflow_changes ties the copy to the row it reads here: keep them the same.
 CAP_OFFER_FROM = CHANGE_DAYS['claude-workflow#34']
@@ -468,6 +482,10 @@ LEAN_START_FROM = CHANGE_DAYS['claude-workflow#72']
 START_CAP = 40_000
 RULES_READERS = frozenset({'implementer', 'implementer-copy', 'implementer-escalated', 'task-reviewer', 'final-reviewer',
                            'plan-simplifier', 'plan-writer', 'plan-reviewer', 'simplifier'})
+# SUMMARIES_FROM, the day every run's client summary began to be recorded, is copied in tests/test_report.py: keep them
+# the same. A Small or Full record dated from it on is warned when it has none SUMMARY_GRACE_DAYS after its date.
+SUMMARIES_FROM = CHANGE_DAYS['claude-workflow#110']
+SUMMARY_GRACE_DAYS = 2
 FIX_WINDOW_DAYS = 14
 NEVER_CONSULT = ('task-reviewer', 'final-reviewer', 'plan-reviewer', 'plan-simplifier', 'fix-checker', 'sweeper',
                  'kit-reviewer', 'plan-writer', 'simplifier')
@@ -1914,7 +1932,64 @@ def read_backfill(path, stats):
     return lines
 
 
-def read_runs(log, stats, backfill):
+def fill_backfill(rec, backfill):
+    """Give a record before schema 8 each fact it leaves out from its backfill line; its own fact always wins."""
+    if field(rec, 'schema', int, 1) < 8:
+        line = backfill.get(tuple(run_ref(rec).values()), {})
+        for key in ('headline', 'spec', 'goal'):
+            if key not in rec and key in line:
+                rec[key] = line[key]
+
+
+def key_tuple(kind, key):
+    """A key's strings, (date, project, branch) for a run and (project, path) for a change, or None for a bad key."""
+    if kind == 'change':
+        key = key.get('spec') if isinstance(key, dict) else None
+    if not isinstance(key, dict):
+        return None
+    names = tuple(key.get(n) for n in (('project', 'path') if kind == 'change' else ('date', 'project', 'branch')))
+    return names if all(isinstance(n, str) and n for n in names) else None
+
+
+def read_summaries(path, stats):
+    """The side file's newest line per (kind, key_tuple), counting the malformed lines; of two lines written in one
+    second the later in the file wins."""
+    newest = {}
+    for line in read_jsonl(path, stats):
+        kind, digest, size, link = (line.get(k, '') for k in ('kind', 'hash', 'bytes', 'link'))
+        names = key_tuple(kind, line.get('key')) if kind in ('run', 'change') else None
+        written = parse_time(line.get('written_at'))
+        if (names is None or written is None or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)
+                or not isinstance(size, int) or isinstance(size, bool)
+                or link is not None and not (isinstance(link, str) and link)):  # null for a page with no artifact
+            stats['skipped'] += 1
+            continue
+        if (kind, names) not in newest or written >= newest[kind, names][0]:
+            account = line.get('account')
+            newest[kind, names] = written, dict(line, account=account if isinstance(account, str) else None)
+    return {key: line for key, (_, line) in newest.items()}
+
+
+def summary_ref(line):
+    """What --json gives of a side-file line: never its account."""
+    return {k: line[k] for k in ('link', 'hash', 'bytes', 'written_at')}
+
+
+def read_pages(folder, hashes):
+    """{hash: html} for each of hashes folder keeps a readable page of; one that is not 64 lower-case hex is never
+    opened."""
+    pages = {}
+    for digest in hashes:
+        if re.fullmatch('[0-9a-f]{64}', digest):
+            try:
+                with open(os.path.join(folder, digest + '.html'), encoding='utf-8') as f:
+                    pages[digest] = f.read()
+            except (OSError, UnicodeDecodeError):
+                pass
+    return pages
+
+
+def read_runs(log, stats, backfill, summaries):
     runs = []
     for rec in read_jsonl(log, stats):
         raw = dict(rec)
@@ -1924,13 +1999,7 @@ def read_runs(log, stats, backfill):
         rec['_time'] = t
         rec['_started'] = parse_time(rec.get('started'))
         rec['schema'] = field(rec, 'schema', int, 1)
-        # A record before schema 8 takes each fact it leaves out from its backfill line; its own fact always wins.
-        triple = tuple(run_ref(rec).values())
-        if rec['schema'] < 8:
-            line = backfill.get(triple, {})
-            for key in ('headline', 'spec', 'goal'):
-                if key not in rec and key in line:
-                    rec[key] = line[key]
+        fill_backfill(rec, backfill)
         rec['steps'] = read_steps(rec)
         rec['plan_pair'] = read_plan_pair(rec)
         rec['waves'] = read_waves(rec)
@@ -1952,10 +2021,12 @@ def read_runs(log, stats, backfill):
         headline = field(rec, 'headline', str, '').strip()
         rec['headline'] = headline or None
         rec['goal'] = goal_name(rec.get('goal'))
-        spec = field(rec, 'spec', dict, {})
-        rec['spec'] = ({'project': spec['project'], 'path': spec['path']}
-                       if all(isinstance(spec.get(k), str) and spec[k] for k in ('project', 'path')) else None)
+        spec = key_tuple('change', rec)
+        rec['spec'] = dict(zip(('project', 'path'), spec)) if spec else None
         rec['kit_search'] = field(rec, 'kit_search', str, None)
+        triple = tuple(run_ref(rec).values())
+        summary = summaries.get(('run', triple)) if field(rec, 'path', str, None) in ('small', 'full') else None
+        rec['summary'] = summary_ref(summary) if summary else None
         runs.append(rec)
     return runs
 
@@ -3661,6 +3732,16 @@ def kit_search_problems(run, span):
     return [problem('kit_search_unloaded', f'kit_search {value!r} has no skills-check load at or before it')]
 
 
+def summary_problems(run, now):
+    """A Small or Full record's warning when it is dated from SUMMARIES_FROM on, at least SUMMARY_GRACE_DAYS before now,
+    and has no client summary; a record with no run key, which summary.py due never lists, gets none."""
+    if (field(run, 'path', str, None) not in ('small', 'full') or run['summary'] is not None or run['_time'] is None
+            or key_tuple('run', run) is None or run_date(run) < SUMMARIES_FROM
+            or now - run['_time'] < datetime.timedelta(days=SUMMARY_GRACE_DAYS)):
+        return []
+    return [problem('summary_missing', 'no client summary recorded')]
+
+
 def health(projects_root, runs, now, records, pins, spans):
     """Warnings for the problems the transcripts and git show in each run, for this week's sessions with no run
     record and for this week's plan reviews with no plan simplify, then the information lines, then each run's own
@@ -3676,6 +3757,7 @@ def health(projects_root, runs, now, records, pins, spans):
         problems += goal_problems(r)
         problems += plan_pair_problems(r)
         problems += kit_search_problems(r, span)
+        problems += summary_problems(r, now)
         git_problems, usable = check_git(r, (record_final_report(r, span_dispatches(*span)) if span else None) or '')
         unavailable += usable is False
         own_warns = [warning(p, run=run_ref(r), label=label) for p in problems + git_problems]
@@ -3996,6 +4078,7 @@ def run_entry(r, span, warns, info, pins, seen, keep_of, events, typed, git_evid
              'kit_checks': r['kit_checks'], 'kit_check_runs': r['kit_check_runs'], 'offers': r['offers'],
              'categories': r['categories'],
              'headline': r['headline'], 'spec': r['spec'], 'goal': r['goal'],
+             'summary': r['summary'],
              'minutes': (r['_time'] - r['_started']).total_seconds() / 60 if known else None,
              'window': None if span is None else dict(zip(('transcript', 'start', 'end'), span)),
              'warns': texts(warns), 'warnings': warns, 'info': info,
@@ -4532,14 +4615,14 @@ def every_transcript(projects_root):
     return [q for p in main_transcripts(projects_root) for q in [p, *subagent_transcripts(p)]]
 
 
-def report_data(projects_root, records, runs, spans, pins, now, since, labels_path, skill_files):
+def report_data(projects_root, records, runs, spans, pins, now, since, labels_path, skill_files, summaries):
     """The report's facts and totals, as the dict --json prints; records is the whole run log and spans its
     run_spans. Each transcript row belongs to one unit, the run whose window ends first among those holding it, else
     its transcript's session, and each total is a sum over the units. The models with no price are known once the
     units are read, so their warnings join the health warnings last, after the account label ones. It sets GRIDS,
     then RATES and NO_FABLE, first, from the account-wide calibration of every transcript, whatever since says, and lists every
     transcript's accounts with their labels from the file at labels_path, and the last skills check from the files
-    skill_files names."""
+    skill_files names; summaries is read_summaries' lines."""
     global GRIDS, RATES, NO_FABLE
     paths = every_transcript(projects_root)
     readings = usage_readings(paths, now)
@@ -4701,6 +4784,9 @@ def report_data(projects_root, records, runs, spans, pins, now, since, labels_pa
         'changes': [{'date': date, 'title': title, 'ref': ref} for date, title, ref in CHANGES],
         'skills_check': skills_check_facts(skill_files, now),
         'accounts': accounts,
+        'change_summaries': [{'spec': dict(zip(('project', 'path'), names)), **summary_ref(line)}
+                             for (kind, names), line in sorted(summaries.items(), key=lambda item: item[0])
+                             if kind == 'change'],
         'runs': entries,
         'sessions': sessions,
         'totals': {'scoreboard': scoreboard(runs, entries, sessions, advisor, usage),
@@ -5051,6 +5137,8 @@ def main():
     ap.add_argument('--skills-check-last', default=os.path.expanduser('~/.claude/skills-check-last.json'))
     ap.add_argument('--skills-check-searches', default=os.path.expanduser('~/.claude/skills-check-searches.jsonl'))
     ap.add_argument('--kits', default=os.path.expanduser('~/.claude/kits'))
+    ap.add_argument('--summaries', default=os.path.expanduser('~/.claude/workflow-summaries.jsonl'))
+    ap.add_argument('--summary-dir', default=os.path.expanduser('~/.claude/workflow-archive/summaries'))
     ap.add_argument('--no-cache', action='store_true')
     ap.add_argument('--changed-since', metavar='CURSOR')
     mode = ap.add_mutually_exclusive_group()
@@ -5059,6 +5147,7 @@ def main():
     mode.add_argument('--schema', action='store_true')
     mode.add_argument('--json', action='store_true')
     mode.add_argument('--goals', action='store_true')
+    mode.add_argument('--summary-pages', nargs='+', metavar='HASH')
     mode.add_argument('--html', nargs='?', metavar='FILE',
                       const=os.path.expanduser('~/.claude/workflow-dashboard.html'))
     args = ap.parse_args()
@@ -5075,6 +5164,9 @@ def main():
     if args.schema:
         print(json.dumps(dict(SCHEMA, category_list=category_list()), indent=2))
         return 0
+    if args.summary_pages:
+        print(json.dumps({'pages': read_pages(args.summary_dir, args.summary_pages)}))
+        return 0
     since = parse_time(args.since)
     if args.since and since is None:
         ap.error('--since must be YYYY-MM-DD')
@@ -5085,7 +5177,8 @@ def main():
         since = now - datetime.timedelta(days=HEALTH_DAYS)
     stats = {'skipped': 0}
     backfill = read_backfill(args.backfill, stats)
-    records = [r for r in read_runs(args.log, stats, backfill) if r['_time'] is None or r['_time'] <= now]
+    summaries = read_summaries(args.summaries, stats)
+    records = [r for r in read_runs(args.log, stats, backfill, summaries) if r['_time'] is None or r['_time'] <= now]
     runs = [r for r in records if since is None or r['_time'] is None or r['_time'] >= since]
     if args.goals:
         goals = known_goals(args.projects, records, now)
@@ -5110,7 +5203,7 @@ def main():
     if args.json or args.html:
         data = report_data(args.projects, records, runs, spans, pins, now, since, args.accounts,
                            {'lock': args.skill_lock, 'last': args.skills_check_last,
-                            'searches': args.skills_check_searches})
+                            'searches': args.skills_check_searches}, summaries)
         if args.json:
             try:
                 if args.changed_since is not None:

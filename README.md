@@ -90,6 +90,7 @@ A kit specializes the workflow for one topic, only on the tasks it fits: it adds
 | A kit's own review | `kit-reviewer` | Opus | `high` |
 | Re-check of listed findings | `fix-checker` | Sonnet | `medium` |
 | Sweeps | `sweeper` | Haiku | `medium` |
+| Run and change summaries | `summariser` | Sonnet | `medium` |
 | Final review, and the Small path's reviewer | `final-reviewer` | Fable | `high`; `xhigh` in risk areas |
 | The four agents `simplify` launches | `simplifier` | Opus | `high` |
 
@@ -118,11 +119,11 @@ The all-model limit is watched too, on the same pace: at a projected all-model %
 
 ## How it's enforced
 
-<img src="brand/diagrams/what-is-checked.svg" alt="The configuration the harness checks (twelve custom agents, the dispatch hook, the startup hook, the context cap hook and the kit offer hook) and the instructions followed but not checked (the CLAUDE.md section) both shape every session and subagent.">
+<img src="brand/diagrams/what-is-checked.svg" alt="The configuration the harness checks (thirteen custom agents, the dispatch hook, the startup hook, the context cap hook and the kit offer hook) and the instructions followed but not checked (the CLAUDE.md section) both shape every session and subagent.">
 
 | Piece | File | What it does |
 |---|---|---|
-| Custom agents | `agents/*.md` | Twelve agents with model and effort pinned in frontmatter, but `plan-writer`, whose effort each dispatch sets. Each names only the tools it uses in `tools:` and sets `omitClaudeMd: true`, so it starts with no `CLAUDE.md` loaded (Claude Code 2.1.271 or later); the nine that apply project rules, the implementers and the task, final and plan reviewers, `plan-simplifier`, `simplifier` and `plan-writer`, read the project's root `CLAUDE.md` first, and `plan-writer` and `plan-reviewer` read `~/.claude/CLAUDE.md` before it. Implementers can't spawn agents; reviewers can't edit files and never consult the advisor. `sweeper`, on Haiku, is read-only the same way: it takes a lookup of five or more reads off the main session and reports only the conclusion, under 300 words, each fact with where it was read and what it couldn't verify marked, with no count line. Reviewers give each finding a category from their area's list and end with a guarded `Strengths:` section. Task and final reviewers end with a fixed `Findings: critical=N important=N minor=N [unneeded=N] strengths=N` line, `fix-checker` with `Verdicts: fixed=N not_proportionate=N open=N`, `plan-simplifier` with `Findings: cuts=N flags=N strengths=N` and `plan-reviewer` with `Findings: findings=N strengths=N`. |
+| Custom agents | `agents/*.md` | Thirteen agents with model and effort pinned in frontmatter, but `plan-writer`, whose effort each dispatch sets. Each names only the tools it uses in `tools:` and sets `omitClaudeMd: true`, so it starts with no `CLAUDE.md` loaded (Claude Code 2.1.271 or later); the nine that apply project rules, the implementers and the task, final and plan reviewers, `plan-simplifier`, `simplifier` and `plan-writer`, read the project's root `CLAUDE.md` first, and `plan-writer` and `plan-reviewer` read `~/.claude/CLAUDE.md` before it. Implementers can't spawn agents; reviewers can't edit files and never consult the advisor. `sweeper`, on Haiku, is read-only the same way: it takes a lookup of five or more reads off the main session and reports only the conclusion, under 300 words, each fact with where it was read and what it couldn't verify marked, with no count line. Reviewers give each finding a category from their area's list and end with a guarded `Strengths:` section. Task and final reviewers end with a fixed `Findings: critical=N important=N minor=N [unneeded=N] strengths=N` line, `fix-checker` with `Verdicts: fixed=N not_proportionate=N open=N`, `plan-simplifier` with `Findings: cuts=N flags=N strengths=N` and `plan-reviewer` with `Findings: findings=N strengths=N`. |
 | Dispatch hook | `hooks/guard-agent-dispatch.py` | PreToolUse on `Agent`. Denies a dispatch with no `model` when the type is missing or `general-purpose`, which would otherwise run silently on the main session's model. Denies a final review, `final-reviewer` or a `general-purpose` one matched by description, until the transcript shows `simplify` since the previous launched final review. Denies a plan review, `plan-reviewer` or a `general-purpose` one matched by description, until the transcript shows a launched plan simplify since the previous launched plan review. A session started by a `Handoff <n>:` brief through `start_session` also reads, for both rules, its predecessors' transcripts in its own project folder, each up to its handoff call, back along the chain; one started from a pasted brief, as after an account handoff, or from another project folder does not. Silent on everything else, never answers `allow`, fails open. |
 | Startup hook | `hooks/session-start-superpowers.sh` | On `startup`, `clear` and `compact`, prints `using-superpowers`, `karpathy-guidelines` and the installed kits as `kit.py list` prints them. A missing file or a failing list is noted on stderr; the rest still loads. Combined output stays under the 10,000-character cap. |
 | Commit guard | `hooks/guard-main-commit.py` | Optional. Answers `ask` for a commit landing on `main` or `master`, `deny` in bypass mode. |
@@ -145,6 +146,7 @@ Still unenforced, by design: choosing the path, reading the stage, the fix-round
 - **Health check:** `workflow-report.py --health` runs the same checks on demand and at a measure's checkpoint. It and `--brief` read the last 7 days unless `--since` is given; `--json` and `--html` read everything.
 - **JSON:** `workflow-report.py --json` prints every run in range, its steps and findings, and the totals as one JSON object with a `version`. Each WARN also comes as an object with its kind, its run or session, and its step, skill or agent; each run and session carries its transcript's title; each session also carries its start, end, project (its first working directory), `replay`, true for a replay benchmark's launcher or judge session, and the slash commands typed in it, by name and time, never their arguments; the stage table comes once under `stage_table`, and the workflow's major changes, each with its install day, title and PR, under `changes`, and the last skills check under `skills_check`: its time, whether one is due, the skills it reviewed and every recorded skill search, each match with its latest decision; each finding carries its category and validity, each review step its strengths, and the list itself comes under `categories`; each step carries its agent id, time and end, each dispatch its id, time, end, the step it is tied to, its `start_context` (its subagent transcript's first nonzero context, null with none) and whether it is a pair's second half, whose spend stays in the run and its `final_review` phase but out of the scoreboard's final review row, and a skill load the step it is. Each run and session also carries `phases`, its spend split by phase (design, plan writing, implementation, each review step, simplify, coordination, unattributed), per model with its cost per token kind and its advisor calls, which add up to its `models` and `advisor`. Each run and session also carries `context`, its main-transcript calls and their context tokens, median and max, whether a call passed its own model's cap (300K, or 500K on Fable from the day that cap was installed), the calls past it and its handoff time; `tool_results`, the characters of tool results by class; and `sweeps`, its inline and delegated sweeps; `totals.context` sums them per week. Each run, session, phase, dispatch and tied step carries `fable_pct` and `all_pct`, its estimated share of the week's Fable and all-models limits, converted from list-price cost at rates fitted each week from the transcripts' `get_usage` readings (`totals.usage`, a week without a usable rate borrowing the nearest week's); each `totals.weeks` row and scoreboard row carries `fable_pct` and `all_pct` summed over its known parts, with `pct_unknown`, how many parts were left out. A handed-off run reads its whole chain of transcripts, back through each `Handoff` session start, as one window. Every transcript row belongs to one run or to its transcript's session, so every total but `totals.usage` is a sum over the runs and sessions exported. It holds personal data: print it, never write it into a repo.
 - **Cache:** the reporter keeps what it parsed from each transcript in `~/.claude/workflow-report-cache/`, by the file's size and time, so only new or grown transcripts are read again; `--no-cache` bypasses it and gives the same output. The folder is local and private. `--json --changed-since CURSOR` prints only the runs and sessions whose entry changed since the export that gave the cursor, each under a stable `key`, with the keys removed since and a new `cursor`; `--changed-since 0` starts from nothing.
+- **Summaries:** every Small and Full run, and every change (all the runs of one spec), gets a private client page from the `summariser` agent, in the colours and type style of the project's own `DESIGN.md` when it has one. `scripts/summary.py` records each in `~/.claude/workflow-summaries.jsonl` (`--summaries`), which only grows, the newest line per run or change winning, and keeps the page, without its "Resume here" block, by its hash in `~/.claude/workflow-archive/summaries` (`--summary-dir`). In `--json` each run carries its `summary` (link, hash, bytes and time, `null` for none; the link alone is `null` for a page recorded without an artifact), and `change_summaries` lists the changes'. `workflow-report.py --summary-pages HASH...` prints kept pages by hash. `--health` warns `summary_missing` on a Small or Full record with none, dated from this version on and at least two days old.
 - **Page:** `workflow-report.py --html [FILE]` writes the same data as one self-contained HTML page, by default `~/.claude/workflow-dashboard.html`, outside every repo. It opens from disk and stays private. `/workflow-dashboard` rebuilds it and publishes it as a private artifact, updating the same link each time; running the command is the owner's yes, and nothing else publishes it.
 
 ```bash
@@ -165,35 +167,87 @@ Still unenforced, by design: choosing the path, reading the stage, the fix-round
 
 ### Offered skills and commands
 
-A skill or command the owner triggers is offered at a fixed moment, or never. The session asks one yes/skip question and runs it only on yes; a skip means "not now", and the offer comes back at its next moment. When more than one summary is due at one stopping point, only the widest is offered (`change-summary`, then `run-summary`, then `session-summary`), and the narrower ones count as offered. Any summary offer restarts the session summary's clock.
+A skill or command the owner triggers is offered at a fixed moment, or never. The session asks one yes/skip question and runs it only on yes; a skip means "not now", and the offer comes back at its next moment.
 
 | Skill or command | When it's offered |
 |---|---|
 | `grill-me` | On every Full design, once, right before the owner approves it. |
 | `session-summary` | At the next stopping point each time context has grown by about a third of the window since the last summary or offer, once more near auto-compact, and right before a handoff. |
-| `run-summary` | When a Small or Full run finishes, right after its run record is written. The owner can also run `/run-summary` at any time. |
-| `change-summary` | When a change's last PR merges: no other branch of its spec has an open PR and its plan has no task left. The owner can also run `/change-summary` at any time. |
+| `run-summary` | Never offered: the owner types it; every run and change gets one from `summariser`. |
+| `change-summary` | Never offered: the owner types it; every run and change gets one from `summariser`. |
 | `handoff` | At the cap, at a stopping point, drafted so a yes costs only the switch. After a skip, it comes back once context has grown a further 50K. |
 | Handoff to the other account | At a stopping point, when the weekly all-models % is at 90 or the projected-100% warning fires and `~/.claude/workflow-accounts.json` names another account. After a skip, it comes back once the weekly % has risen a further 5 points or the projected warning starts firing. A 5-hour limit is waited out, never handed off. |
 | Archiving the session | Last, once nothing the owner asked of the session is left open. Never at a handoff, since the successor shares the worktree: the last session of the chain makes the offer and names the earlier ones, left for the owner to archive. An app action, not a skill: on yes the session archives itself. |
 | A kit | On a Small or Full request that fits a kit the startup hook lists and the project neither names nor declines. Three answers, not yes/skip: `Use it`, `Not now` and `Never here`, as `claude-md/kits.md` says under **Suggest**. |
 | `skills-check` | At the first stopping point of a fresh session whose startup hook says a check is due, more than 30 days after the last one; never in a session started from a plan, a handoff or by another session. After a skip, the next session offers it. The owner can also run `/skills-check` or `/skills-check search <topic>` at any time. |
+| `summaries-catch-up` | Never offered: the daily scheduled task runs it, and the owner can type it. |
 | `session-cleanup` | Never offered: the owner runs `/session-cleanup` when the sidebar holds too many sessions. It archives only what they approve from its list. |
 | `workflow-dashboard` | Never offered: the owner runs `/workflow-dashboard` when they want the page, and its link stays the same, so nothing is lost by waiting. |
+
+### The daily summaries task
+
+A finished run gets its summary from the session that finished it. A daily scheduled task runs `/summaries-catch-up` for the rest: changes, and runs with none, at most 20 a day. Create it once this version is installed, since the command doesn't exist before:
+
+1. In the desktop app's **Code** tab, open **Scheduled** and create a local task (**Only on this computer**), set to run daily in this repo's folder.
+2. Make its instructions `/summaries-catch-up`.
+3. Add the rules below to `~/.claude/settings.json`: you add them yourself, since no session, agent or installer edits permission settings.
+4. Click **Run now** once and watch which prompts are left. A run that meets a prompt waits for your answer in its own session. `summary_missing` shows what stayed without a page only for Small and Full runs dated from this version on and at least two days old, not for changes or older runs.
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(/usr/bin/python3 -I ~/.claude/scripts/summary.py due)",
+      "Bash(/usr/bin/python3 -I ~/.claude/scripts/summary.py records *)",
+      "Bash(/usr/bin/python3 -I ~/.claude/scripts/summary.py last *)",
+      "Bash(/usr/bin/python3 -I ~/.claude/scripts/summary.py record *)",
+      "Bash(gh pr list *)",
+      "Bash(git -C <project> worktree list)",
+      "Bash(git -C <project> remote get-url origin)",
+      "Bash(git -C <project> symbolic-ref --short refs/remotes/origin/HEAD)",
+      "Bash(find ~/.claude/workflow-archive*)",
+      "Bash(find \"<home>/.claude/workflow-archive/*)",
+      "Bash(ls -l *)",
+      "Bash(date '+%Y-%m-%d %H:%M:%S %Z')",
+      "Read(~/.claude/workflow-archive/**)",
+      "Read(/<project>/**)",
+      "mcp__ccd_session_mgmt__get_usage",
+      "mcp__claude-artifacts__guide",
+      "mcp__claude-artifacts__publish_files",
+      "mcp__claude-artifacts__get_artifact",
+      "mcp__claude-artifacts__list_files"
+    ]
+  }
+}
+```
+
+`<home>` is your home folder's absolute path. Repeat each `<project>` line for every project in your run log, with its absolute path; the doubled slash that gives in the `Read` rule is how an absolute path is written there. If a `PreToolUse` hook of yours rewrites commands, write the `Bash` rules for the rewritten command, since that is what they are matched against. On Windows the installed files name the running Python in place of `/usr/bin/python3`, so write the `summary.py` rules with that path, as [Windows](#windows) says for the settings snippet.
+
+The rules allow no write outside the temp folder but `summary.py record`'s own line and page. Its path options come before the subcommand, so these rules don't match a call that moves them. Claude Code never lets a `find` rule approve `-delete`, `-exec` or another action that writes.
+
+These have no rule, because a wildcard would let them write anywhere:
+
+- `git -C <project> log` and `git -C <project> show`, which take `--output=<file>`. Every page needs them, for the branch's history and for `git -C <project> show <main>:DESIGN.md`. They run without a prompt only where Claude Code itself accepts them as read-only, which it doesn't promise for a repository outside the task's folder.
+- `cp`, which copies screenshots beside the page, when there are any. The page itself needs no rule: Claude Code lets a session write in its own scratchpad folder.
+- `mktemp -d`, used only when a session has no scratchpad folder.
+- `/usr/bin/find`, used only to look for the ledger of a run that has none archived.
+
+In Manual mode they can stop the run at a prompt. To run unattended, choose **Auto** as the task's permission mode where your account has it: a classifier then reviews these commands in place of a prompt, and can refuse one. A summary that fails stays due for the next day.
 
 ## Layout
 
 ```
-agents/          twelve custom agents
+agents/          thirteen custom agents
 brand/           the mark, the README header, the diagrams' sources and renders, and the glyph outlines they're drawn with
 claude-md/       the CLAUDE.md section; kits.md: the kit rules, read on demand; replay.md: the replay benchmark's rules, read on demand
 hooks/           dispatch hook, startup hook, commit guard, context cap hook, kit offer hook
-scripts/         failing-test check, workflow report, wave.py, kit.py, replay.py, skills_check.py
+scripts/         failing-test check, workflow report, wave.py, kit.py, replay.py, skills_check.py, summary.py
 skills/          change-summary: the /change-summary command;
                  run-summary: the /run-summary command;
                  session-cleanup: the /session-cleanup command;
                  session-summary: the /session-summary command;
                  skills-check: the /skills-check command;
+                 summaries-catch-up: the /summaries-catch-up command;
                  workflow-dashboard: the /workflow-dashboard command
 tools/           replay_dispatches.py: replays past dispatches through the dispatch hook;
                  render_diagrams.py: draws brand/ from its sources;

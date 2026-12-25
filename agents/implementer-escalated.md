@@ -1,8 +1,8 @@
 ---
 name: implementer-escalated
-description: Fresh round 3 implementer one tier up from Opus, for a task whose findings or checks are still open after two rounds.
-model: fable
-effort: high
+description: Fresh round 3 implementer one tier up from `implementer`, for a task whose findings or checks are still open after two rounds.
+model: opus
+effort: xhigh
 tools: Read, Edit, Write, Bash, Monitor, TaskStop, WebFetch, mcp__Claude_Browser__*
 omitClaudeMd: true
 skills:

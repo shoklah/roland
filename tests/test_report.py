@@ -40,6 +40,7 @@ PLAN_EFFORT_FROM = '2026-11-23'  # CHANGE_DAYS['claude-workflow#67'] in scripts/
 LEAN_START_FROM = '2026-11-29'  # CHANGE_DAYS['claude-workflow#72'] in scripts/workflow-report.py: keep them the same.
 FABLE_CAP_FROM = '2026-12-03'  # CHANGE_DAYS['claude-workflow#80'] in scripts/workflow-report.py: keep them the same.
 SUMMARIES_FROM = '2026-12-23'  # CHANGE_DAYS['claude-workflow#110'] in scripts/workflow-report.py: keep them the same.
+OPUS_SEATS_FROM = '2026-12-25'  # CHANGE_DAYS['claude-workflow#115'] in scripts/workflow-report.py: keep them the same.
 
 
 # Copied from scripts/workflow-report.py's unit_key, so the tests compute keys apart from the script: keep them the same.
@@ -2780,14 +2781,16 @@ class HealthCheck(HealthRows):
         self.assertEqual(self.health(), ['WARN: session sess-1.jsonl: plan review without plan-simplifier: Plan review'])
 
     def pins(self, skills=False, final='opus', plan=False):
-        """A fixture agents folder: final-reviewer pinned final/high, fix-checker sonnet/medium and implementer
-        opus/medium, simplifier opus/high, summariser sonnet/medium, and plan-reviewer fable/high and plan-writer fable with no effort, as
-        agents/plan-writer.md pins it, when plan is true, listing their skills only when skills is true."""
+        """A fixture agents folder: final-reviewer pinned final/high, fix-checker sonnet/medium, implementer
+        opus/medium, implementer-escalated opus/xhigh, simplifier opus/high, summariser sonnet/medium,
+        and plan-reviewer fable/high and plan-writer fable with no effort, as agents/plan-writer.md pins it, when plan
+        is true, listing their skills only when skills is true."""
         folder = os.path.join(self.root, 'agents')
         os.makedirs(folder, exist_ok=True)
         agents = (('final-reviewer', final, 'high', ['andrej-karpathy-skills:karpathy-guidelines']),
                   ('fix-checker', 'sonnet', 'medium', []),
                   ('implementer', 'opus', 'medium', []),
+                  ('implementer-escalated', 'opus', 'xhigh', []),
                   ('simplifier', 'opus', 'high', []),
                   ('summariser', 'sonnet', 'medium', []))
         planners = (('plan-reviewer', 'fable', 'high', []), ('plan-writer', 'fable', None, []))
@@ -3010,7 +3013,8 @@ class HealthCheck(HealthRows):
 
     def test_an_old_record_with_implementer_dispatches_warns_nothing_new(self):
         # The outputs are pinned as the reporter gave them before implementers had a step kind (commit 2361578): a
-        # general-purpose stand-in would change the named-role and model checks too.
+        # general-purpose stand-in would change the named-role and model checks too. The page hashes were taken again when
+        # the stage 1 plan seat moved to Opus (claude-workflow#115), the only change to the page.
         warn = 'WARN: b (2026-11-05): '
         strengths = warn + 'task_review step 1 strengths are missing, more than three, or lack a category or summary'
         facts = warn + 'record lacks headline, spec, goal'
@@ -3019,10 +3023,10 @@ class HealthCheck(HealthRows):
         share = "Advisor share of this week's Fable use: 0% ($0.00 of $0.00)\n"
         review = {'step': 'task_review', 'agent_id': 'tr1', 'task': 1, 'round': 0, 'counts': {}, 'findings': []}
         for steps, health, brief, page, warnings in (
-                ([review], [strengths, facts], strengths + ' (+1 more, run --health)', 'be8787c50489a813',
+                ([review], [strengths, facts], strengths + ' (+1 more, run --health)', '6078dfcec85dcd95',
                  [(strengths, 'strengths_unrecorded', review_step), (facts, 'record_fact_missing', None)]),
                 ([dict(review, agent_id='im1')], [mismatch, strengths, facts], mismatch + ' (+2 more, run --health)',
-                 '5e90c0bf04e59a5d', [(mismatch, 'step_agent_mismatch', review_step),
+                 '46d80f3a0f2592d7', [(mismatch, 'step_agent_mismatch', review_step),
                                       (strengths, 'strengths_unrecorded', review_step),
                                       (facts, 'record_fact_missing', None)])):
             out = self.old_record_outputs(steps)
@@ -3627,6 +3631,25 @@ class HealthCheck(HealthRows):
                     self.assertIn('plan-writer ran on claude-fable-5-2/medium, pinned fable, but stage 2 moves it to '
                                   'opus: Review', '\n'.join(self.health(*args)))
 
+    def test_the_stage_2_final_review_takes_opus_at_xhigh_from_the_install_day(self):
+        day = datetime.date.fromisoformat(OPUS_SEATS_FROM)
+        # (days from the install day the stage was read, and the review launched, stage, expected kinds)
+        cases = ((-1, -1, '2', ['agent_off_pin']), (0, 0, '2', []), (1, 1, '2', []), (1, 1, '1', ['agent_off_pin']),
+                 (-1, 1, '2', []))     # a run in flight across the install day follows the new rules
+        for read, offset, stage, expected in cases:
+            with self.subTest(read=read, offset=offset, stage=stage):
+                self.tearDown()
+                self.setUp()
+                self.day = (day + datetime.timedelta(days=offset)).isoformat()
+                rows = self.reviewed('fr', 'Findings: critical=0 important=0 minor=0 unneeded=0',
+                                     sub_model='claude-opus-5-6', sub_effort='xhigh', subagent_type='final-reviewer',
+                                     description='Final review', model='opus', effort='xhigh')
+                started = (day + datetime.timedelta(days=read)).isoformat() + 'T09:00:00Z'
+                self.schema2_run([SIMPLIFY_STEP, FINAL_STEP], rows, started=started,
+                                 date=self.day + 'T12:00:00Z', stage=stage)
+                args = ('--agents', self.pins(final='fable'), '--now', self.day + 'T13:00:00Z')
+                self.assertEqual([k for k in self.kinds(*args) if k == 'agent_off_pin'], expected)
+
     def test_a_dateless_records_stage_reads_as_either_table(self):
         # No started and no date: the stage may mean the old 2 or the new one, so a Fable seat on its pin passes.
         self.day = '2026-11-20'
@@ -3723,6 +3746,26 @@ class HealthCheck(HealthRows):
                 rows += self.agent('fr', subagent_type='final-reviewer', description='Final review')
                 self.schema2_run([SIMPLIFY_STEP, FINAL_STEP], rows, date='2026-12-24T12:00:00Z')
                 self.assertEqual(self.health('--agents', self.pins(), '--now', '2026-12-25T11:00:00Z'), expected)
+
+    def test_the_escalated_seats_old_pins_pass_up_to_the_day_it_moved(self):
+        # PAST_PINS: implementer-escalated was fable/high, or opus/high under the old stage override, up to and on
+        # OPUS_SEATS_FROM.
+        after = (datetime.date.fromisoformat(OPUS_SEATS_FROM) + datetime.timedelta(days=1)).isoformat()
+        cases = ((OPUS_SEATS_FROM, 'claude-fable-5-2', 'high', []), (OPUS_SEATS_FROM, 'claude-opus-5-5', 'high', []),
+                 (after, 'claude-fable-5-2', 'high', ['agent_off_pin']),
+                 (after, 'claude-opus-5-6', 'high', ['agent_off_pin']), (after, 'claude-opus-5-6', 'xhigh', []))
+        for day, model, effort, expected in cases:
+            with self.subTest(day=day, model=model, effort=effort):
+                self.tearDown()
+                self.setUp()
+                self.day = day
+                rows = self.reviewed('im', 'DONE', sub_model=model, sub_effort=effort,
+                                     subagent_type='implementer-escalated', description='Task 1 round 3')
+                rows += self.agent('fr', subagent_type='final-reviewer', description='Final review')
+                self.schema2_run([SIMPLIFY_STEP, FINAL_STEP], rows, started=day + 'T09:00:00Z',
+                                 date=day + 'T12:00:00Z')
+                args = ('--agents', self.pins(), '--now', day + 'T13:00:00Z')
+                self.assertEqual([k for k in self.kinds(*args) if k == 'agent_off_pin'], expected)
 
     def test_a_risk_area_small_run_is_warned(self):
         self.final_run(path='small', risk_area=True)
@@ -4628,7 +4671,7 @@ class HealthCheck(HealthRows):
     def test_each_stage_table_day_is_its_changes_row(self):
         changes = self.json()['changes']
         for ref, day in (('claude-workflow#57', STAGES_BY_PACE_FROM), ('claude-workflow#67', PLAN_EFFORT_FROM),
-                         ('claude-workflow#72', LEAN_START_FROM)):
+                         ('claude-workflow#72', LEAN_START_FROM), ('claude-workflow#115', OPUS_SEATS_FROM)):
             with self.subTest(ref=ref):
                 self.assertEqual([r['date'] for r in changes if r['ref'] == ref], [day])
 
@@ -4714,6 +4757,23 @@ class HealthCheck(HealthRows):
                 self.records([rec])
                 data = self.json('--now', (day + datetime.timedelta(days=5)).isoformat() + 'T00:00:00Z')
                 self.assertEqual(data['totals']['models']['main']['plan']['differs'], differs)
+
+    def test_the_stage_1_plan_seat_moves_to_opus_on_the_install_day(self):
+        day = datetime.date.fromisoformat(OPUS_SEATS_FROM)
+        before, on, after = ((day + datetime.timedelta(days=n)).isoformat() + 'T10:00:00Z' for n in (-1, 0, 1))
+        # (started, main model, what it adds to plan's differs)
+        cases = ((before, 'claude-fable-5-2', 0), (before, 'claude-opus-5-6', 1),
+                 (on, 'claude-fable-5-2', 0), (on, 'claude-opus-5-6', 0),
+                 (after, 'claude-fable-5-2', 1), (after, 'claude-opus-5-6', 0))
+        for started, model, differs in cases:
+            with self.subTest(started=started, model=model):
+                self.tearDown()
+                self.setUp()
+                rec, _ = self.staged_run(started, 'plan', '1', model, effort='medium')
+                self.records([rec])
+                data = self.json('--now', (day + datetime.timedelta(days=3)).isoformat() + 'T00:00:00Z')
+                self.assertEqual(data['totals']['models']['main']['plan']['differs'], differs)
+                self.assertNotIn('stage_model_differs', self.kinds(data=data))
 
     def test_a_plan_run_with_no_day_does_not_differ_on_effort_alone(self):
         # Built by hand, not with staged_run: the record has no started and an unreadable date, so only its head,

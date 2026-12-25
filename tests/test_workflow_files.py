@@ -47,7 +47,7 @@ SUMMARISER_TOOLS = ('Read, Edit, Write, Bash, mcp__claude-artifacts__guide, mcp_
 ROLES = {
     'implementer': ('opus', 'medium', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
     'implementer-copy': ('sonnet', 'medium', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
-    'implementer-escalated': ('fable', 'high', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
+    'implementer-escalated': ('opus', 'xhigh', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
     'plan-reviewer': ('fable', 'high', REVIEWER_TOOLS, [GUIDELINES]),
     'plan-simplifier': ('opus', 'high', SIMPLIFIER_TOOLS, [GUIDELINES]),
     'simplifier': ('opus', 'high', SIMPLIFIER_TOOLS, None),
@@ -216,9 +216,20 @@ class AgentFiles(unittest.TestCase):
                      '**Wave:**', '/usr/bin/python3 -I ~/.claude/scripts/wave.py', '**Offers:**', 'grill-me',
                      'offers', 'agent_id', 'validity', 'S1', 'category_list', 'severity `unneeded`',
                      'fix: address review findings', '`F7 verdict: fixed`',
-                     'State at handoff <n>:', 'Read only this:', 'Beyond list: ', 'Fable at `medium`'):
+                     'State at handoff <n>:', 'Read only this:', 'Beyond list: '):
             with self.subTest(must=must):
                 self.assertIn(must, text)
+
+    def test_the_rules_escalate_to_opus_in_every_stage(self):
+        rules, readme = read('claude-md/agentic-workflow.md'), read('README.md')
+        self.assertIn('(`implementer-copy` to `implementer`, `implementer` to `implementer-escalated`)', rules)
+        for text in (rules, readme):
+            self.assertIn('| Opus at `xhigh`; Fable at `xhigh` in risk areas |', text)
+            for gone in ('Fable at `medium`', '`final-reviewer` and `implementer-escalated`',
+                         'stays on a fresh `implementer`', '`final-reviewer` in stage 3 and Out',
+                         '`final-reviewer`, `implementer-escalated`'):
+                with self.subTest(gone=gone):
+                    self.assertNotIn(gone, text)
 
     def test_the_rules_dispatch_the_summariser_after_the_run_record(self):
         rules = read('claude-md/agentic-workflow.md')
@@ -263,8 +274,8 @@ class AgentFiles(unittest.TestCase):
 
     def test_the_readme_names_the_design_and_plan_effort(self):
         text = read('README.md')
-        for must in ('| Design and plan | main session | Fable | `medium` |', '| Fable at `medium` |',
-                     '| Opus at `medium` |'):
+        for must in ('| Design and plan | main session | Opus | `medium` |', '| Opus at `medium` |',
+                     '| Round 3 from `implementer` | `implementer-escalated` | Opus | `xhigh` |'):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 

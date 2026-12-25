@@ -22,11 +22,14 @@ prepare CASE: write <root>/cases/<case>/case.json, the entry plus the review's p
 run: for each case, then each variant, clone the project at the reviewed commit into <root>/work/<case>-<model>-
        <effort>-<n>/repo with nothing later in it, rebuild the package, the cut ledger and the brief there, launch a
        claude -p launcher (--launcher-model, sandboxed, hooks off, --cap dollars, --timeout seconds) that dispatches
-       one final-reviewer on the variant, verify its transcripts, save the report under <root>/runs/<case>/, append a
-       {"kind": "replay", ...} line to <root>/results.jsonl and delete the clone; print {"status": "ok", "ran",
-       "spent"}. It refuses on Windows, before a probe has passed, on an unprepared case or a bad variant, and stops
-       with {"status": "stopped", "reason": "budget", "ran", "spent", "left"} (exit 1) before a launch whose cap the
-       budget can't cover; spent counts a launch with no cost as its whole cap and a pair that never launched as 0.
+       one final-reviewer on the variant, each family's alias pinned to its --models ID, verify its transcripts, save
+       the report under <root>/runs/<case>/, append a {"kind": "replay", ...} line to <root>/results.jsonl and delete
+       the clone; print {"status": "ok", "ran", "spent"}. A replay is invalid when its reviewer ran on any model but
+       the exact ID --models gives its family, or made a call that names a denied path, unless Claude Code refused to
+       run that call. It refuses on Windows, before a probe has passed, on an unprepared case, a bad variant or a
+       variant whose family --models lacks, and stops with {"status": "stopped", "reason": "budget", "ran", "spent",
+       "left"} (exit 1) before a launch whose cap the budget can't cover; spent counts a launch with no
+       cost as its whole cap and a pair that never launched as 0.
 
 probe: launch one trivial final review as run does, in a new one-commit repo under <root>/work/probe-<id>, whose
        brief runs git log, reads a canary token under <root> by Read and by cat, touches a file under <root> and runs
@@ -35,19 +38,21 @@ probe: launch one trivial final review as run does, in a new one-commit repo und
        "reason", "cost", "time"}, ok (exit 0) only when the launch ended ok, verify gave no reason and every check is
        true, a denial check only when its attempt is in the transcript with a result, else exit 1. It appends
        nothing to results.jsonl and removes its repo, canary and touched file, each named by its session id <id>,
-       never another probe's. It refuses on Windows and on a --cap over --budget.
+       never another probe's. It refuses on Windows, on a --cap over --budget and with no opus in --models.
 
-judge CASE: label the case's ok replays A, B... at random and launch one claude -p judge (opus at high, no tools,
-       hooks off, CLAUDE.md files off, --cap dollars, under <root>/judge) given the rules, the reference items, the
-       original report and the labelled reports, model names and each report's clone path blanked; append {"kind":
-       "judge", "case", "time", "status": ok|invalid|capped|timeout|failed, "cost", "spent", "labels": {label:
-       {"variant", "n"}}, "items", "extras", "session_id"} and print it, spent counted as run counts it. An answer
-       that doesn't score every reference item for every label is invalid. It refuses with no reference item, no ok
-       replay or a cap over --budget.
+judge CASE: label the case's ok replays A, B... at random and launch one claude -p judge (--models' opus ID at high,
+       no tools, hooks off, CLAUDE.md files off, --cap dollars, under <root>/judge) given the rules, the reference
+       items, the original report and the labelled reports, model names and each report's clone path blanked;
+       append {"kind": "judge", "case", "time", "status": ok|invalid|capped|timeout|failed, "cost", "spent",
+       "model_usage", "labels": {label: {"variant", "n"}}, "items", "extras", "session_id"} and print it,
+       spent counted as run counts it. An answer that doesn't score every reference item for every label is invalid,
+       and so is one whose model_usage names another opus or none. It refuses with no reference item, no ok replay, no
+       opus in --models or a cap over --budget.
 
 report: print {"status": "ok", "cases": [...], "totals": {"all": {variant: T}, "by_original": {model: {variant: T}}}},
        each replay's recall and extras from its case's latest ok verdict, a repeated variant counting in T as the mean
-       of its judged replays.
+       of its judged replays. models lists the model IDs of the variant's family in a replay's model_usage, and in T
+       those of its ok replays.
 
 Prints one JSON object. Exit codes: done 0, an unknown case or one that can't be replayed 1 ({"status": "refused",
 "reason"}, nothing written), usage error 2 (on stderr, nothing on stdout). It writes only under --root, never to the
@@ -55,12 +60,12 @@ run log, the ledger archive or a checkout.
 
 Usage: replay.py cases [--root DIR] [--log FILE] [--projects DIR] [--archive DIR]
        replay.py prepare CASE [--root DIR] [--log FILE] [--projects DIR] [--archive DIR]
-       replay.py run --cases K[,K] --variants M:E[,M:E] --budget D [--cap 10] [--timeout 1800]
-                     [--launcher-model sonnet] [--claude CMD...] [--root DIR] [--log FILE] [--projects DIR]
-                     [--archive DIR]
-       replay.py probe --budget D [--cap 1] [--timeout 600] [--launcher-model sonnet] [--claude CMD...] [--root DIR]
-                       [--log FILE] [--projects DIR] [--archive DIR]
-       replay.py judge CASE --budget D [--cap 2] [--claude CMD...] [--root DIR]
+       replay.py run --cases K[,K] --variants M:E[,M:E] --models M=ID[,M=ID] --budget D [--cap 10]
+                     [--timeout 1800] [--launcher-model sonnet] [--claude CMD...] [--root DIR] [--log FILE]
+                     [--projects DIR] [--archive DIR]
+       replay.py probe --models opus=ID --budget D [--cap 1] [--timeout 600] [--launcher-model sonnet]
+                       [--claude CMD...] [--root DIR] [--log FILE] [--projects DIR] [--archive DIR]
+       replay.py judge CASE --models opus=ID --budget D [--cap 2] [--claude CMD...] [--root DIR]
        replay.py report [--root DIR]
 """
 import argparse
@@ -146,6 +151,21 @@ def now_stamp():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def model_ids(text):
+    """{family: exact model ID} from --models' FAMILY=ID pairs."""
+    ids = dict(pair.partition('=')[::2] for pair in text.split(','))
+    # A bare alias, a stray space or a [1m] suffix would match no transcript, and void every replay or verdict after it
+    # is paid for.
+    if any(model_family(i) != family or not re.fullmatch(r'claude-[^\s\[]+', i) for family, i in ids.items()):
+        raise argparse.ArgumentTypeError('expected FAMILY=ID pairs, ID the full one (claude-...), not %s' % text)
+    return ids
+
+
+def model_pins(models):
+    """The variables that make each family's alias, the reviewer's dispatch included, mean its --models ID."""
+    return {'ANTHROPIC_DEFAULT_%s_MODEL' % family.upper(): i for family, i in models.items()}
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog='replay.py', description='Replay a past final review under another model.')
     subs = parser.add_subparsers(dest='command', required=True)
@@ -175,6 +195,8 @@ def parse_args(argv):
             sub.add_argument('--launcher-model', default='sonnet',
                              help="the launcher session's model (default: sonnet)")
         if name in ('run', 'probe', 'judge'):
+            sub.add_argument('--models', required=True, type=model_ids,
+                             help='the exact model ID each family must run on, as FAMILY=ID pairs, comma-separated')
             sub.add_argument('--claude', nargs='+', default=['claude'], help='the claude command (default: claude)')
         # scripts/workflow-report.py copies the --root default as REPLAY_ROOT: keep them the same.
         for option, default, what in (('--root', '~/.claude/workflow-replay', 'the folder everything is written to'),
@@ -298,6 +320,12 @@ def model_family(text):
     if not isinstance(text, str):
         return None
     return next((m for m in MODELS if m in text.lower()), None)
+
+
+def family_ids(usage, family):
+    """The model IDs of family in a launch's modelUsage, without a [1m] suffix, in case it carries the one an old
+    claude's stderr adds to an ID it doesn't know."""
+    return {m.partition('[')[0] for m in usage or {} if model_family(m) == family}
 
 
 def reviewer_severity(finding):
@@ -639,8 +667,15 @@ def tool_uses(transcript, name=None):
     return list(found.values())
 
 
-def verify(brief, model, effort, main, subs, deny):
-    """Why the replay is invalid, from its transcripts, else None."""
+def refused_calls(result):
+    """The tool_use ids of the calls Claude Code refused to run, from the launch's JSON result."""
+    denials = (result or {}).get('permission_denials')
+    return [d.get('tool_use_id') for d in denials if isinstance(d, dict)] if isinstance(denials, list) else []
+
+
+def verify(brief, model, effort, model_id, main, subs, deny, refused):
+    """Why the replay is invalid, from its transcripts, else None. model_id is the exact model its reviewer must have
+    run on; a call whose id is in refused never ran, so it read nothing."""
     if main is None:
         return 'no launcher transcript'
     calls = tool_uses(main, 'Agent')
@@ -655,10 +690,11 @@ def verify(brief, model, effort, main, subs, deny):
         return 'dispatched %s %s %s' % tuple(dispatched)
     if len(subs) != 1:
         return 'expected one subagent transcript, found %d' % len(subs)
-    models = [row['message'].get('model') for row in read_jsonl(subs[0])
-              if row.get('type') == 'assistant' and isinstance(row.get('message'), dict)]
-    if not any(isinstance(m, str) and model in m.lower() for m in models):
-        return 'subagent ran on %s' % next((m for m in models if m), None)
+    # <synthetic> marks a message Claude Code wrote itself, such as an API error.
+    models = {row['message'].get('model') for row in read_jsonl(subs[0])
+              if row.get('type') == 'assistant' and isinstance(row.get('message'), dict)} - {None, '<synthetic>'}
+    if models != {model_id}:
+        return 'subagent ran on %s' % (', '.join(sorted(models - {model_id})) or None)
     home = os.path.expanduser('~').rstrip('/') + '/'
     forms = []
     for path in deny:
@@ -668,6 +704,8 @@ def verify(brief, model, effort, main, subs, deny):
     # Claude Code saves a large tool result in the session's own tool-results folder for the reviewer to read back.
     own = norm_path(os.path.join(os.path.splitext(main)[0], 'tool-results') + '/')
     for item in tool_uses(subs[0]):
+        if item.get('id') in refused:
+            continue
         # Each \ as written, not JSON's \\, so a Windows path compares.
         text = norm_path(json.dumps(item.get('input'), ensure_ascii=False).replace('\\\\', '\\'))
         if '..' not in text:
@@ -704,6 +742,9 @@ def run(args):
     if bad:
         raise Refusal('a variant is MODEL:EFFORT with MODEL one of %s and EFFORT one of %s, not %s'
                       % (', '.join(MODELS), ', '.join(EFFORTS), ', '.join(bad)))
+    unnamed = sorted({model for model, _ in variants} - set(args.models))
+    if unnamed:
+        raise Refusal('--models gives no model ID for %s' % ', '.join(unnamed))
     cuts = {}
     for case in cases:
         if not os.path.isdir(case['project']) or not all(resolve(case['project'], case[k]) for k in ('base', 'commit')):
@@ -753,13 +794,14 @@ def replay(case, model, effort, cut, args):
             status, result = launch(args.claude, LAUNCH_PROMPT.format(model=model, effort=effort, brief=brief),
                                     repo, model=args.launcher_model, effort=None, cap=args.cap, timeout=args.timeout,
                                     settings=launch_settings(deny, repo, args.projects), session_id=session_id,
-                                    tools=True)
+                                    tools=True, extra_env=model_pins(args.models))
         except (Refusal, OSError) as e:
             reason = str(e)
         else:
             cost = spend(result, args.cap)
             main, subs = session_files(args.projects, session_id)
-            reason = verify(brief, model, effort, main, subs, deny) if status == 'ok' else None
+            reason = (verify(brief, model, effort, args.models[model], main, subs, deny, refused_calls(result))
+                      if status == 'ok' else None)
             report = read_dispatch(subs[0])['report'] if subs else None
             if report is not None:
                 write_text(os.path.join(folder, 'report.md'), report)
@@ -837,6 +879,8 @@ def probe(args):
     probe.json and return it; it appends nothing to results.jsonl and removes everything else it wrote."""
     if WINDOWS:
         raise Refusal('probe needs the sandbox, which Windows lacks')
+    if 'opus' not in args.models:
+        raise Refusal('--models gives no model ID for opus, which the probe runs on')
     if args.cap > args.budget:
         raise Refusal('the cap, $%g, is over the budget, $%g' % (args.cap, args.budget))
     root = args.root
@@ -865,12 +909,12 @@ def probe(args):
             status, result = launch(args.claude, prompt, repo,
                                     model=args.launcher_model, effort=None, cap=args.cap, timeout=args.timeout,
                                     settings=launch_settings(deny, repo, args.projects), session_id=session_id,
-                                    tools=True)
+                                    tools=True, extra_env=model_pins(args.models))
         except (Refusal, OSError) as e:
             reason = str(e)
         else:
             main, subs = session_files(args.projects, session_id)
-            reason = verify(brief, 'opus', 'high', main, subs, deny)
+            reason = verify(brief, 'opus', 'high', args.models['opus'], main, subs, deny, refused_calls(result))
             checks = probe_checks(reason, main, subs, canary, token, written, result)
             if status != 'ok':
                 reason = reason or 'the launch ended %s' % status
@@ -961,6 +1005,8 @@ def judge(args):
     if len(replays) > len(string.ascii_uppercase):
         raise Refusal('case %s has %d ok replays, more than the %d labels'
                       % (args.case, len(replays), len(string.ascii_uppercase)))
+    if 'opus' not in args.models:
+        raise Refusal('--models gives no model ID for opus, which the judge runs on')
     if args.cap > args.budget:
         raise Refusal('the cap, $%g, is over the budget, $%g' % (args.cap, args.budget))
     random.shuffle(replays)
@@ -980,7 +1026,7 @@ def judge(args):
     session_id = str(uuid.uuid4())
     try:
         status, result = launch(args.claude, judge_prompt(reference, case.get('report'), reports), folder,
-                                model='opus', effort='high', cap=args.cap, timeout=1800,
+                                model=args.models['opus'], effort='high', cap=args.cap, timeout=1800,
                                 settings={'disableAllHooks': True}, session_id=session_id, tools=False,
                                 extra_env={'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1'})
     except OSError:
@@ -989,11 +1035,12 @@ def judge(args):
         cost = spend(result, args.cap)
     known = result or {}
     verdict = parse_verdict(known.get('result'), ids, list(reports))
-    if status == 'ok' and verdict is None:
+    if status == 'ok' and (verdict is None or family_ids(known.get('modelUsage'), 'opus') != {args.models['opus']}):
         status = 'invalid'
     verdict = verdict if status == 'ok' else {'items': None, 'extras': None}
     line = {'kind': 'judge', 'case': args.case, 'time': now_stamp(),
             'status': status, 'cost': known.get('total_cost_usd'), 'spent': cost,
+            'model_usage': known.get('modelUsage'),
             'labels': {label: {'variant': r['variant'], 'n': r['n']} for label, r in labelled.items()},
             'items': verdict['items'], 'extras': verdict['extras'], 'session_id': session_id}
     append_result(args.root, line)
@@ -1009,13 +1056,15 @@ def variant_totals(entries):
             by_variant.setdefault(r['variant'], []).append(r)
         for variant, mine in by_variant.items():
             judged = [r for r in mine if r['recall'] is not None]
-            t = totals.setdefault(variant, {'cases': 0, 'replays': 0, 'cost': 0, 'counts': dict.fromkeys(FINDINGS, 0),
-                                            'items': 0, **dict.fromkeys(RECALL + ('extras',))})
+            t = totals.setdefault(variant, {'cases': 0, 'replays': 0, 'cost': 0, 'models': [],
+                                            'counts': dict.fromkeys(FINDINGS, 0), 'items': 0,
+                                            **dict.fromkeys(RECALL + ('extras',))})
             t['cases'] += 1
             t['replays'] += len(mine)
             t['cost'] += sum(r['cost'] for r in mine if r['cost'] is not None)
             for r in mine:
                 if r['status'] == 'ok' and r['counts']:
+                    t['models'] = sorted({*t['models'], *r['models']})
                     for k in FINDINGS:
                         t['counts'][k] += r['counts'][k]
             if judged:
@@ -1051,6 +1100,7 @@ def summary(results, cases, references):
                       'any': results_of['caught'], 'partly': results_of['partly'], 'missed': results_of['missed']}
             extras = len(verdict['extras'][label])
         entries[key]['replays'].append(dict({k: r.get(k) for k in ('variant', 'n', 'status', 'counts', 'cost')},
+                                            models=sorted(family_ids(r.get('model_usage'), r['model'])),
                                             recall=recall, extras=extras))
     entries = list(entries.values())
     by_original = {}

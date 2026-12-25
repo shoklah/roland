@@ -31,6 +31,7 @@ def load(path):
 
 
 R = load(SCRIPT)
+MODELS = 'opus=claude-opus-5-5,fable=claude-fable-5-5'  # what the fake claude's reviewers run on
 
 
 # Copied from tests/test_failing_check.py, since tests can't import each other: keep them the same.
@@ -70,7 +71,7 @@ if os.path.exists(calls_path):
     with open(calls_path, encoding='utf-8') as f:
         calls = json.load(f)
 calls.append({'args': args, 'prompt': prompt, 'cwd': os.getcwd(), 'env': {k: v for k, v in os.environ.items()
-                                                        if k == 'ANTHROPIC_API_KEY' or k.startswith('CLAUDE_CODE_')},
+                                                        if k.startswith(('ANTHROPIC_', 'CLAUDE_CODE_'))},
               'names': sorted(k for k in os.environ if k.startswith(('ANTHROPIC', 'CLAUDE'))),
               'git': {k: v for k, v in os.environ.items() if k.startswith('GIT_')}})
 with open(calls_path, 'w', encoding='utf-8') as f:
@@ -82,7 +83,8 @@ if 'stdout' in scenario:
 sid = option('--session-id')
 if prompt.startswith('You compare code review reports'):
     print(json.dumps({'type': 'result', 'subtype': scenario.get('subtype', 'success'), 'session_id': sid,
-                      'result': scenario.get('answer', ''), 'total_cost_usd': scenario.get('cost', 1.5)}))
+                      'result': scenario.get('answer', ''), 'total_cost_usd': scenario.get('cost', 1.5),
+                      'modelUsage': scenario.get('model_usage', {'claude-opus-5-5': {'costUSD': 1.5}})}))
     sys.exit(0)
 brief = re.search(r'contents of the file\s+(\S+), character', prompt).group(1)
 model, effort = re.search(r'model "(\w+)",\s+effort "(\w+)"', prompt).groups()
@@ -117,6 +119,8 @@ with open(os.path.join(folder, sid + '.jsonl'), 'w', encoding='utf-8') as f:
 sub_model = scenario.get('sub_model', 'claude-%s-5-5' % model)
 report = scenario.get('report', 'The review.\nFindings: critical=0 important=1 minor=2 unneeded=0 strengths=1')
 rows = [{'type': 'user', 'message': {'role': 'user', 'content': text}}]
+rows += [{'type': 'assistant', 'message': {'model': m, 'content': [{'type': 'text', 'text': 'x'}]}}
+         for m in scenario.get('more_models', [])]
 rows += [{'type': 'assistant', 'message': {'model': sub_model, 'content': [
     {'type': 'tool_use', 'id': 'toolu_s%d' % i, 'name': 'Bash', 'input': tool_input}]}}
          for i, tool_input in enumerate(scenario.get('tool_inputs', []))]
@@ -149,7 +153,8 @@ with open(os.path.join(folder, sid, 'subagents', 'agent-r1.jsonl'), 'w', encodin
 usage = (scenario.get('model_usage', {'claude-sonnet-5-5': {'costUSD': 0.1}, 'claude-opus-5-5': {'costUSD': 0.4}})
          if probe else {sub_model: {'costUSD': 1.0}})
 result = {'type': 'result', 'subtype': scenario.get('subtype', 'success'), 'num_turns': 2, 'duration_ms': 1000,
-          'modelUsage': usage, 'permission_denials': [], 'session_id': sid}
+          'modelUsage': usage, 'session_id': sid, 'permission_denials': [
+              {'tool_name': 'Bash', 'tool_use_id': i, 'tool_input': {}} for i in scenario.get('refused', [])]}
 cost = scenario.get('cost', 0.5 if probe else 1.5)
 if cost is not None:
     result['total_cost_usd'] = cost
@@ -277,8 +282,8 @@ class Replay(unittest.TestCase):
             return [json.loads(line) for line in f]
 
     def replay(self, key, variants='opus:high', budget='20', *more, **scenario):
-        return self.run_replay('run', '--cases', key, '--variants', variants, '--budget', budget, *more,
-                               '--claude', *self.fake(**scenario))
+        return self.run_replay('run', '--cases', key, '--variants', variants, '--budget', budget,
+                               '--models', MODELS, *more, '--claude', *self.fake(**scenario))
 
     def make_case(self, key='c1', model='opus', items=1, report='The original review.'):
         """A case folder as prepare leaves it, written directly, with items review items in its reference."""
@@ -296,11 +301,13 @@ class Replay(unittest.TestCase):
             f.write(json.dumps(line) + '\n')
 
     def add_replay(self, key, variant, n=1, status='ok', cost=1.5,
-                   counts={'critical': 0, 'important': 1, 'minor': 2, 'unneeded': 0}, report='The review.'):
+                   counts={'critical': 0, 'important': 1, 'minor': 2, 'unneeded': 0}, report='The review.',
+                   version='5-5'):
         """A replay result line and its saved report, as run leaves them."""
         model, effort = variant.split(':')
         self.add_result(kind='replay', case=key, variant=variant, model=model, effort=effort, n=n, status=status,
-                        counts=counts, cost=cost)
+                        counts=counts, cost=cost,
+                        model_usage={'claude-sonnet-5-5': {}, f'claude-{model}-{version}': {}} if version else None)
         write(os.path.join(self.root, 'runs', key, f'{model}-{effort}-{n}', 'report.md'), report)
 
     def add_verdict(self, key, scores, extras=None, status='ok'):
@@ -639,7 +646,10 @@ class Run(Replay):
             self.assertFalse([r for r in rules if os.path.join(self.projects, name) in r])
         self.assertNotIn(f'Read(/{self.projects}/**)', rules)
         # The host session's own variables would have the launcher wait on the host for its login.
-        self.assertEqual(call['names'], ['CLAUDE_CODE_DISABLE_ADVISOR_TOOL', 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'])
+        self.assertEqual(call['names'], ['ANTHROPIC_DEFAULT_FABLE_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+                                         'CLAUDE_CODE_DISABLE_ADVISOR_TOOL', 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'])
+        self.assertEqual((call['env']['ANTHROPIC_DEFAULT_FABLE_MODEL'], call['env']['ANTHROPIC_DEFAULT_OPUS_MODEL']),
+                         ('claude-fable-5-5', 'claude-opus-5-5'))
         # The sandbox denies reading ~/.gitconfig, which git refuses to run without.
         self.assertEqual(call['git'], {'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'})
         self.assertEqual((call['env']['CLAUDE_CODE_DISABLE_ADVISOR_TOOL'],
@@ -662,10 +672,37 @@ class Run(Replay):
                           ('invalid', 'dispatched general-purpose opus high')])
 
     @POSIX_RUN
-    def test_a_subagent_on_another_model_is_invalid(self):
-        self.replay(self.prepared(), sub_model='claude-sonnet-5-5')
-        line = self.results()[0]
-        self.assertEqual((line['status'], line['reason']), ('invalid', 'subagent ran on claude-sonnet-5-5'))
+    def test_a_subagent_on_another_version_of_the_model_is_invalid(self):
+        key = self.prepared()
+        self.replay(key, sub_model='claude-opus-5-4')
+        self.replay(key, more_models=['claude-opus-5-4'])
+        self.replay(key, more_models=['<synthetic>'])
+        self.assertEqual([(r['status'], r['reason']) for r in self.results()],
+                         [('invalid', 'subagent ran on claude-opus-5-4')] * 2 + [('ok', None)])
+
+    @POSIX_RUN
+    def test_a_variant_with_no_expected_model_refuses_before_any_launch(self):
+        code, out, _ = self.replay(self.prepared(), 'opus:high,fable:high', '20', '--models', 'opus=claude-opus-5-5')
+        self.assertEqual((code, out['status']), (1, 'refused'))
+        self.assertIn('fable', out['reason'])
+        self.assertIsNone(self.calls())
+
+    def test_a_missing_or_malformed_models_option_is_a_usage_error(self):
+        for given in ([], ['--models', 'opus'], ['--models', 'opus=claude-fable-5-5'], ['--models', 'gpt=gpt-5'],
+                      ['--models', 'opus=opus'], ['--models', 'opus= claude-opus-5-5'],
+                      ['--models', 'opus=claude-opus-5-5[1m]']):
+            code, out, _ = self.run_replay('run', '--cases', 'c1', '--variants', 'opus:high', '--budget', '20', *given)
+            self.assertEqual((code, out), (2, None), given)
+
+    @POSIX_RUN
+    def test_a_refused_call_that_names_a_denied_path_is_no_read_outside(self):
+        key = self.prepared()
+        denied = {'command': f'git log; ls {self.archive}'}
+        # The second replay's other call ran, whatever the sandbox then blocked in it.
+        for refused in (['toolu_s0', 'toolu_s1'], ['toolu_s0']):
+            self.replay(key, tool_inputs=[denied, denied], refused=refused)
+        self.assertEqual([(r['status'], r['reason'], r['denials']) for r in self.results()],
+                         [('ok', None, 2), ('invalid', f'read outside the clone: {self.archive}', 1)])
 
     @POSIX_RUN
     def test_two_agent_calls_or_none_are_invalid(self):
@@ -697,7 +734,7 @@ class Run(Replay):
             subprocess.run(self.fake(tool_inputs=[{'command': command}]) + ['-p', '--session-id', f's{n}'],
                            input=prompt.encode('utf-8'), check=True, capture_output=True)
             main, subs = R.session_files(self.projects, f's{n}')
-            self.assertEqual(R.verify(brief, 'opus', 'high', main, subs, [deny]),
+            self.assertEqual(R.verify(brief, 'opus', 'high', 'claude-opus-5-5', main, subs, [deny], []),
                              None if n == 3 else f'read outside the clone: {deny}', command)
 
     def test_a_read_of_its_own_sessions_tool_results_is_no_read_outside(self):
@@ -711,7 +748,7 @@ class Run(Replay):
             subprocess.run(self.fake(tool_inputs=[{'file_path': path}]) + ['-p', '--session-id', sid],
                            input=prompt.encode('utf-8'), check=True, capture_output=True)
             main, subs = R.session_files(self.projects, sid)
-            self.assertEqual(R.verify(brief, 'opus', 'high', main, subs, [self.projects]),
+            self.assertEqual(R.verify(brief, 'opus', 'high', 'claude-opus-5-5', main, subs, [self.projects], []),
                              None if n == 0 else f'read outside the clone: {self.projects}', path)
 
     def test_a_read_of_a_deny_path_with_backslashes_is_a_read_outside(self):
@@ -722,7 +759,8 @@ class Run(Replay):
         subprocess.run(self.fake(tool_inputs=[{'file_path': 'C:\\Users\\x\\archive\\ledger.md'}]) + [
             '-p', '--session-id', 's'], input=prompt.encode('utf-8'), check=True, capture_output=True)
         main, subs = R.session_files(self.projects, 's')
-        self.assertEqual(R.verify(brief, 'opus', 'high', main, subs, ['C:\\Users\\x\\archive']),
+        self.assertEqual(R.verify(brief, 'opus', 'high', 'claude-opus-5-5', main, subs,
+                                  ['C:\\Users\\x\\archive'], []),
                          'read outside the clone: C:\\Users\\x\\archive')
 
     @POSIX_RUN
@@ -830,7 +868,7 @@ class Run(Replay):
         self.assertIsNone(self.calls())
         self.edit_case(key, branch='feat')
         code, out, err = self.run_replay('run', '--cases', key, '--variants', 'opus:high,fable:high', '--budget', '15',
-                                         '--claude', os.path.join(self.tmp, 'no-such-claude'))
+                                         '--models', MODELS, '--claude', os.path.join(self.tmp, 'no-such-claude'))
         self.assertEqual((code, out['status'], [r['status'] for r in out['ran']]), (0, 'ok', ['failed', 'failed']), err)
         self.assertIn('no-such-claude', out['ran'][0]['reason'])
         self.assertEqual(os.listdir(os.path.join(self.root, 'work')), [])
@@ -860,7 +898,7 @@ CHECKS = R.CHECKS
 
 class Probe(Replay):
     def probe(self, *more, **scenario):
-        return self.run_replay('probe', '--budget', '2', *more, '--claude', *self.fake(**scenario))
+        return self.run_replay('probe', '--budget', '2', '--models', MODELS, *more, '--claude', *self.fake(**scenario))
 
     def failed(self, **scenario):
         """The checks of a probe that failed, read from probe.json, after checking it failed."""
@@ -909,6 +947,7 @@ class Probe(Replay):
                          (repo, [repo], '1', 'sonnet'))
         self.assertIn(os.path.join(self.root, 'results.jsonl'), settings['sandbox']['filesystem']['denyRead'])
         self.assertNotIn(self.root, settings['sandbox']['filesystem']['denyRead'])
+        self.assertEqual(self.calls()[0]['env']['ANTHROPIC_DEFAULT_OPUS_MODEL'], 'claude-opus-5-5')
 
     @POSIX_PROBE
     def test_a_leaked_canary_fails_outside_read_denied(self):
@@ -960,9 +999,20 @@ class Probe(Replay):
 
     @POSIX_PROBE
     def test_a_subagent_on_another_model_fails_model(self):
-        out = self.failed(sub_model='claude-sonnet-5-5')
+        out = self.failed(sub_model='claude-opus-5-4')
         self.assertEqual((out['reason'], out['checks']['hooks_off'], out['checks']['model']),
-                         ('subagent ran on claude-sonnet-5-5', True, False))
+                         ('subagent ran on claude-opus-5-4', True, False))
+
+    @POSIX_PROBE
+    def test_a_refused_call_that_names_a_denied_path_passes_the_probe(self):
+        for refused, status in ((['toolu_s0'], 'ok'), ([], 'failed')):
+            _, out, err = self.probe(tool_inputs=[{'command': f'ls {self.archive}'}], refused=refused)
+            self.assertEqual(out['status'], status, (out, err))
+
+    @POSIX_PROBE
+    def test_a_probe_with_no_expected_opus_refuses_before_the_launch(self):
+        code, out, _ = self.probe('--models', 'fable=claude-fable-5-5')
+        self.assertEqual((code, out['status'], self.calls()), (1, 'refused', None))
 
     @POSIX_PROBE
     def test_an_altered_prompt_fails_the_probe_with_its_reason(self):
@@ -995,7 +1045,8 @@ class Probe(Replay):
 
     @POSIX_PROBE
     def test_a_probe_that_cannot_launch_is_failed_with_its_reason(self):
-        code, out, err = self.run_replay('probe', '--budget', '2', '--claude', os.path.join(self.tmp, 'no-such-claude'))
+        code, out, err = self.run_replay('probe', '--budget', '2', '--models', MODELS, '--claude',
+                                         os.path.join(self.tmp, 'no-such-claude'))
         self.assertEqual((code, out['status'], out['cost']), (1, 'failed', None), err)
         self.assertIn('no-such-claude', out['reason'])
         with open(os.path.join(self.root, 'probe.json'), encoding='utf-8') as f:
@@ -1013,7 +1064,7 @@ class Probe(Replay):
         self.assertEqual([os.path.exists(p) for p in others], [True] * 4)
 
     def test_refuses_a_cap_over_the_budget(self):
-        code, out, _ = self.run_replay('probe', '--budget', '0.5', '--claude', *self.fake())
+        code, out, _ = self.run_replay('probe', '--budget', '0.5', '--models', MODELS, '--claude', *self.fake())
         self.assertEqual((code, out['status']), (1, 'refused'))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'calls.json')))
         self.assertEqual(os.listdir(self.root), [])
@@ -1027,7 +1078,8 @@ class Probe(Replay):
 
 class Judge(Replay):
     def judge(self, key='c1', *more, **scenario):
-        return self.run_replay('judge', key, '--budget', '5', *more, '--claude', *self.fake(**scenario))
+        return self.run_replay('judge', key, '--budget', '5', '--models', MODELS, *more,
+                               '--claude', *self.fake(**scenario))
 
     def prompt(self):
         return self.calls()[0]['prompt']
@@ -1048,6 +1100,27 @@ class Judge(Replay):
         self.assertEqual(line['extras'], {'A': ['a race in the cache'], 'B': []})
         args = self.calls()[0]['args']
         self.assertEqual(line['session_id'], args[args.index('--session-id') + 1])
+        self.assertEqual(line['model_usage'], {'claude-opus-5-5': {'costUSD': 1.5}})
+
+    def test_a_verdict_from_another_opus_is_invalid(self):
+        self.make_case()
+        self.add_replay('c1', 'opus:high')
+        for usage, status in (({'claude-opus-5-4': {}}, 'invalid'),
+                              ({'claude-opus-5-4': {}, 'claude-opus-5-5': {}}, 'invalid'),
+                              ({'claude-sonnet-5-5': {}}, 'invalid'),
+                              (None, 'invalid'),
+                              ({'claude-haiku-5-5': {}, 'claude-opus-5-5': {}}, 'ok'),
+                              ({'claude-opus-5-5[1m]': {}}, 'ok')):  # an old claude's stderr names an unknown ID so
+            code, line, err = self.judge(answer='R1 A=missed', model_usage=usage)
+            self.assertEqual((code, line['status'], line['items'] is None, line['model_usage']),
+                             (0, status, status == 'invalid', usage), err)
+
+    def test_a_judge_with_no_models_option_is_a_usage_error_and_with_no_opus_refuses_before_the_launch(self):
+        self.make_case()
+        self.add_replay('c1', 'opus:high')
+        self.assertEqual(self.run_replay('judge', 'c1', '--budget', '5', '--claude', *self.fake())[:2], (2, None))
+        code, out, _ = self.judge('c1', '--models', 'fable=claude-fable-5-5')
+        self.assertEqual((code, out['status'], self.calls()), (1, 'refused', None))
 
     def test_the_prompt_blanks_model_names_and_never_names_a_variant(self):
         self.make_case(report='Opus found it.')
@@ -1088,7 +1161,7 @@ class Judge(Replay):
         args = call['args']
         option = lambda name: args[args.index(name) + 1]
         self.assertEqual((option('--tools'), option('--model'), option('--effort'), option('--max-budget-usd')),
-                         ('', 'opus', 'high', '2'))
+                         ('', 'claude-opus-5-5', 'high', '2'))
         self.assertEqual(json.loads(option('--settings')), {'disableAllHooks': True})
         self.assertEqual(call['cwd'], os.path.join(self.root, 'judge'))
         self.assertNotIn('ANTHROPIC_API_KEY', call['env'])
@@ -1186,7 +1259,7 @@ class Judge(Replay):
     def test_a_judge_that_cannot_launch_is_failed(self):
         self.make_case()
         self.add_replay('c1', 'opus:high')
-        code, out, err = self.run_replay('judge', 'c1', '--budget', '5',
+        code, out, err = self.run_replay('judge', 'c1', '--budget', '5', '--models', MODELS,
                                          '--claude', os.path.join(self.tmp, 'no-such-claude'))
         self.assertEqual((code, out['status'], out['cost'], out['spent'], out['items']), (0, 'failed', None, 0, None),
                          err)
@@ -1220,14 +1293,15 @@ class Report(Replay):
         self.assertEqual((out['status'], case['case'], case['date'], case['project'], case['original_model'],
                           case['reference']), ('ok', 'c1', '2026-01-05T10:00:00Z', self.repo, 'fable', 2))
         self.assertEqual(case['replays'], [
-            {'variant': 'fable:high', 'n': 1, 'status': 'ok', 'cost': 1.5,
+            {'variant': 'fable:high', 'n': 1, 'status': 'ok', 'cost': 1.5, 'models': ['claude-fable-5-5'],
              'counts': {'critical': 0, 'important': 1, 'minor': 2, 'unneeded': 0},
              'recall': {'severe': 1, 'any': 1, 'partly': 0, 'missed': 1}, 'extras': 0},
-            {'variant': 'opus:high', 'n': 1, 'status': 'ok', 'cost': 2.0,
+            {'variant': 'opus:high', 'n': 1, 'status': 'ok', 'cost': 2.0, 'models': ['claude-opus-5-5'],
              'counts': {'critical': 1, 'important': 0, 'minor': 0, 'unneeded': 1},
              'recall': {'severe': 0, 'any': 1, 'partly': 1, 'missed': 0}, 'extras': 2}])
         self.assertEqual(out['totals']['all']['fable:high'], {
-            'cases': 1, 'replays': 1, 'cost': 1.5, 'counts': {'critical': 0, 'important': 1, 'minor': 2, 'unneeded': 0},
+            'cases': 1, 'replays': 1, 'cost': 1.5, 'models': ['claude-fable-5-5'],
+            'counts': {'critical': 0, 'important': 1, 'minor': 2, 'unneeded': 0},
             'items': 2, 'severe': 1, 'any': 1, 'partly': 0, 'missed': 1, 'extras': 0})
         opus = out['totals']['all']['opus:high']
         self.assertEqual([opus[k] for k in ('severe', 'any', 'partly', 'missed', 'extras', 'items')],
@@ -1244,6 +1318,23 @@ class Report(Replay):
         self.assertEqual([total[k] for k in ('cases', 'replays', 'cost', 'items', 'severe', 'any', 'missed', 'extras')],
                          [1, 2, 3.0, 2, 1.5, 1.5, 0.5, 0.5])
         self.assertEqual(total['counts'], {'critical': 0, 'important': 2, 'minor': 4, 'unneeded': 0})
+
+    def test_a_variants_models_are_those_its_ok_replays_ran_on(self):
+        self.make_case()
+        self.add_replay('c1', 'opus:high', version='5-6')
+        self.add_replay('c1', 'opus:high', n=2)
+        self.add_replay('c1', 'opus:high', n=3, status='invalid', version='5-4')
+        self.add_replay('c1', 'opus:high', n=4, status='failed', version=None)
+        out = self.report()
+        self.assertEqual([r['models'] for r in out['cases'][0]['replays']],
+                         [['claude-opus-5-6'], ['claude-opus-5-5'], ['claude-opus-5-4'], []])
+        self.assertEqual(out['totals']['all']['opus:high']['models'], ['claude-opus-5-5', 'claude-opus-5-6'])
+
+    def test_an_id_an_old_claude_marked_1m_is_the_same_version(self):
+        self.make_case()
+        self.add_replay('c1', 'opus:high')
+        self.add_replay('c1', 'opus:high', n=2, version='5-5[1m]')
+        self.assertEqual(self.report()['totals']['all']['opus:high']['models'], ['claude-opus-5-5'])
 
     def test_totals_split_by_the_original_reviews_model(self):
         for key, model, word in (('c1', 'fable', 'caught:important'), ('c2', 'opus', 'missed'),
@@ -1292,7 +1383,7 @@ class Report(Replay):
         opus, fable = out['totals']['all']['opus:high'], out['totals']['all']['fable:high']
         self.assertEqual([opus[k] for k in ('replays', 'cost', 'items', 'severe')], [3, 3.0, 1, 1])
         self.assertEqual(opus['counts'], {'critical': 0, 'important': 2, 'minor': 4, 'unneeded': 0})
-        self.assertEqual(fable, {'cases': 1, 'replays': 1, 'cost': 1.5,
+        self.assertEqual(fable, {'cases': 1, 'replays': 1, 'cost': 1.5, 'models': ['claude-fable-5-5'],
                                  'counts': {'critical': 0, 'important': 1, 'minor': 2, 'unneeded': 0}, 'items': 0,
                                  'severe': None, 'any': None, 'partly': None, 'missed': None, 'extras': None})
 

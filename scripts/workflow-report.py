@@ -63,10 +63,10 @@ Usage: workflow-report.py [--since YYYY-MM-DD] [--projects DIR] [--log FILE] [--
               (kit_search_missing) or one, other than "not a new kit", with no skills-check load at or before its
               time (kit_search_unloaded), for a Small or Full record dated on or after the summaries' install day and
               2 or more days before --now no recorded client summary (summary_missing), and for a run whose stage was
-              read on or after the stages by pace day it warns on a main session on Fable where its stage calls for
-              Opus (stage_model_differs), and on a pinned agent's dispatch launched after the lean agent start day a
-              start over START_CAP tokens (agent_start_heavy) or, for an agent of RULES_READERS, no CLAUDE.md read
-              (project_rules_unread), unless the run's project holds no root CLAUDE.md today;
+              read on or after the stages by pace day it warns on a main session on Fable where its stage, from 2 on,
+              calls for Opus (stage_model_differs), and on a pinned agent's dispatch launched after the lean agent
+              start day a start over START_CAP tokens (agent_start_heavy) or, for an agent of RULES_READERS, no
+              CLAUDE.md read (project_rules_unread), unless the run's project holds no root CLAUDE.md today;
               then information lines: the "fixed, not proportionate" counts, archives missing or with another
               Started: time, the runs whose git evidence is unavailable, and over this week's main transcripts the
               inline sweeps and those that went 50 or more calls past the context cap with no handoff
@@ -457,13 +457,17 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
             'claude-workflow#106'),
            ('2026-12-22', 'Run and change summaries offered', 'claude-workflow#108'),
            ('2026-12-22', 'Only the widest due summary is offered', 'claude-workflow#109'),
-           ('2026-12-23', 'Every run and change gets a recorded summary', 'claude-workflow#110'))
+           ('2026-12-23', 'Every run and change gets a recorded summary', 'claude-workflow#110'),
+           ('2026-12-25', 'Design, plan and round 3 on Opus; stage 2 final review at xhigh', 'claude-workflow#115'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
-# day passes on the old pin too, since the check reads today's pins. A row is never removed.
+# day passes on the old pin too, since the check reads today's pins. A seat a stage override ran on another model has a
+# row for that one too. A row is never removed.
 PAST_PINS = {'final-reviewer': [(CHANGE_DAYS['claude-workflow#22'], 'fable', 'high'),
                                 (CHANGE_DAYS['claude-workflow#49'], 'opus', 'high')],
              'implementer': [(CHANGE_DAYS['claude-workflow#28'], 'opus', 'high')],
+             'implementer-escalated': [(CHANGE_DAYS['claude-workflow#115'], 'fable', 'high'),
+                                       (CHANGE_DAYS['claude-workflow#115'], 'opus', 'high')],
              'summariser': [(CHANGE_DAYS['claude-workflow#110'], 'haiku', 'medium')]}
 # CAP_OFFER_FROM, the day the context cap hook was installed, is copied in tests/test_report.py, whose
 # test_json_exports_the_dated_workflow_changes ties the copy to the row it reads here: keep them the same.
@@ -474,6 +478,8 @@ FABLE_CAP_FROM = CHANGE_DAYS['claude-workflow#80']
 STAGES_BY_PACE_FROM = CHANGE_DAYS['claude-workflow#57']
 # PLAN_EFFORT_FROM, the day the plan seat gained its effort, is copied in tests/test_report.py: keep them the same.
 PLAN_EFFORT_FROM = CHANGE_DAYS['claude-workflow#67']
+# OPUS_SEATS_FROM, the day the stage 1 plan seat moved to Opus, is copied in tests/test_report.py: keep them the same.
+OPUS_SEATS_FROM = CHANGE_DAYS['claude-workflow#115']
 # LEAN_START_FROM, the day agents started lean and read the project rules first, is copied in tests/test_report.py:
 # keep them the same. A dispatch after that day (the day's earlier ones ran before the install) is warned when its
 # start is over START_CAP tokens, or, when its agent is one of RULES_READERS, whose bodies tests/test_workflow_files.py
@@ -682,19 +688,25 @@ SKILL_OUTCOMES = {'brainstorming': 'spec', 'writing-plans': 'plan', 'simplify': 
                   'test-driven-development': 'failing_test', 'subagent-driven-development': 'record'}
 # The stage table's model and effort for a run's main session, by the record's path and stage; None is the owner's
 # choice. PAST_RECOMMENDED is the table before STAGES_BY_PACE_FROM, PACE_RECOMMENDED the table from it until
-# PLAN_EFFORT_FROM, when the plan seat gained its effort, and stage_tables says which a run's day reads. A
-# difference is counted; from the install day, a main session on Fable where its stage calls for Opus is warned.
+# PLAN_EFFORT_FROM, when the plan seat gained its effort, PLAN_EFFORT_RECOMMENDED the table from then until
+# OPUS_SEATS_FROM, when the stage 1 plan seat moved to Opus, and RECOMMENDED the table since; stage_tables says which a
+# run's day reads. A difference is counted; from STAGES_BY_PACE_FROM, a main session on Fable where its stage, from 2
+# on, calls for Opus is warned.
 PAST_RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
                     'plan': {'1': 'fable', '2': 'fable', '3': 'opus', 'out': 'opus'},
                     'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
 PACE_RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
                     'plan': {'1': 'fable', '2': 'opus', '3': 'opus', 'out': 'opus'},
                     'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
+PLAN_EFFORT_RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
+                           'plan': {'1': 'fable/medium', '2': 'opus/medium', '3': 'opus/medium', 'out': 'opus/medium'},
+                           'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
 RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
-               'plan': {'1': 'fable/medium', '2': 'opus/medium', '3': 'opus/medium', 'out': 'opus/medium'},
+               'plan': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
                'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
 # Each stage table with its install day, oldest first; the first has none.
-STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED), (PLAN_EFFORT_FROM, RECOMMENDED))
+STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED),
+                (PLAN_EFFORT_FROM, PLAN_EFFORT_RECOMMENDED), (OPUS_SEATS_FROM, RECOMMENDED))
 JSON_VERSION = 1
 CACHE_VERSION = 24
 STATE_VERSION = 1
@@ -3247,17 +3259,19 @@ def check_steps(run, dispatches, events, pins):
             continue
         sub_tr = sub_usage(sub)
         model, effort = ran_on(sub_tr)
-        # The overrides the stage allows, in the old stage names: an explicit model in stage 3 or Out, final-reviewer's seats (Opus at xhigh
-        # in Out, Fable outside Out at xhigh passed in a risk area, and Fable at high as a pair's second half) and,
-        # for a dispatch on or before the day a seat moved, the agent's old pin from PAST_PINS. A model or effort the
-        # transcript doesn't show passes.
+        # The overrides the stage allows, in the old stage names: an explicit model in stage 3 or Out, final-reviewer's
+        # seats (Opus at xhigh in Out, and in stage 3 for a dispatch from OPUS_SEATS_FROM on, Fable outside Out at xhigh
+        # passed in a risk area, and Fable at high as a pair's second half) and, for a dispatch on or before the day a
+        # seat moved, the agent's old pin from PAST_PINS. A model or effort the transcript doesn't show passes.
         final = agent == 'final-reviewer'
         fable = on_model(model or '', 'fable')
         day = d['time'][:10] if d['time'] else run_day
         effort_ok = not effort or not pin['effort'] or effort == pin['effort']
         model_ok = (not model or not pin['model'] or on_model(model, pin['model'])
                     or bool(inp.get('model')) and any(stage in ('3', 'out') for stage in stages))
-        seat_ok = final and any(stage == 'out' and effort == 'xhigh' and (not model or on_model(model, 'opus'))
+        opus_seat = day is None or day >= OPUS_SEATS_FROM
+        seat_ok = final and any((stage == 'out' or stage == '3' and opus_seat) and effort == 'xhigh'
+                                and (not model or on_model(model, 'opus'))
                                 or fable and stage != 'out' and run.get('risk_area') is True
                                 and inp.get('effort') == effort == 'xhigh'
                                 or fable and d['pair'] and effort == 'high' for stage in stages)
@@ -3451,7 +3465,7 @@ def check_run(path, start, end, run, pins):
     if run['schema'] >= 6 and field(run, 'path', str, None) != 'plan':
         problems += check_kits(run, path, end, dispatches)
     day, stage, run_path = stage_day(run), field(run, 'stage', str, None), field(run, 'path', str, None)
-    # Stage 1 never warns, though its Full path cell is Opus: the implementation session is Opus in every stage.
+    # Stage 1 never warns, though its Full and plan cells are Opus, since the warning protects the Fable limit.
     if (day is not None and day >= STAGES_BY_PACE_FROM and stage != '1'
             and all(stage_cell(table, run_path, stage)[0] == 'opus' for table in stage_tables(day))):
         model = main_ran_on(path, start, end)[0]

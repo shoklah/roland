@@ -48,12 +48,12 @@ ROLES = {
     'implementer': ('opus', 'medium', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
     'implementer-copy': ('sonnet', 'medium', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
     'implementer-escalated': ('opus', 'xhigh', IMPLEMENTER_TOOLS, [GUIDELINES, TDD]),
-    'plan-reviewer': ('fable', 'high', REVIEWER_TOOLS, [GUIDELINES]),
+    'plan-reviewer': ('opus', 'high', REVIEWER_TOOLS, [GUIDELINES]),
     'plan-simplifier': ('opus', 'high', SIMPLIFIER_TOOLS, [GUIDELINES]),
     'simplifier': ('opus', 'high', SIMPLIFIER_TOOLS, None),
-    'task-reviewer': ('opus', 'high', REVIEWER_TOOLS, [GUIDELINES]),
+    'task-reviewer': ('sonnet', 'high', REVIEWER_TOOLS, [GUIDELINES]),
     'fix-checker': ('sonnet', 'medium', CHECKER_TOOLS, None),
-    'final-reviewer': ('fable', 'high', REVIEWER_TOOLS, [GUIDELINES]),
+    'final-reviewer': ('opus', 'xhigh', REVIEWER_TOOLS, [GUIDELINES]),
     'sweeper': ('haiku', 'medium', SWEEPER_TOOLS, None),
     'kit-reviewer': ('opus', 'high', CHECKER_TOOLS, None),
     'plan-writer': ('fable', None, WRITER_TOOLS, [GUIDELINES, 'writing-plans']),
@@ -211,7 +211,7 @@ class AgentFiles(unittest.TestCase):
         text = read('claude-md/agentic-workflow.md')
         self.assertLessEqual(len(text.splitlines()), 30)  # About 25 lines.
         for must in ('failing-test-check.py', 'workflow-log.jsonl', 'workflow-report.py --brief',
-                     'workflow-report.py --schema', '**Advisor:** off in every stage', '**Failing-test check:** exempt:',
+                     'workflow-report.py --schema', '**Advisor:** off:', '**Failing-test check:** exempt:',
                      'workflow-archive', 'Started:', '"plan"', 'F1',
                      '**Wave:**', '/usr/bin/python3 -I ~/.claude/scripts/wave.py', '**Offers:**', 'grill-me',
                      'offers', 'agent_id', 'validity', 'S1', 'category_list', 'severity `unneeded`',
@@ -220,16 +220,15 @@ class AgentFiles(unittest.TestCase):
             with self.subTest(must=must):
                 self.assertIn(must, text)
 
-    def test_the_rules_escalate_to_opus_in_every_stage(self):
+    def test_the_rules_name_no_stage(self):
         rules, readme = read('claude-md/agentic-workflow.md'), read('README.md')
         self.assertIn('(`implementer-copy` to `implementer`, `implementer` to `implementer-escalated`)', rules)
-        for text in (rules, readme):
-            self.assertIn('| Opus at `xhigh`; Fable at `xhigh` in risk areas |', text)
-            for gone in ('Fable at `medium`', '`final-reviewer` and `implementer-escalated`',
-                         'stays on a fresh `implementer`', '`final-reviewer` in stage 3 and Out',
-                         '`final-reviewer`, `implementer-escalated`'):
-                with self.subTest(gone=gone):
-                    self.assertNotIn(gone, text)
+        self.assertIn('Main sessions run on Opus at `medium` on every path', rules)
+        self.assertIn('pass `effort: max` on `final-reviewer` in risk areas, and no other override', rules)
+        self.assertNotRegex(rules, r'(?i)fable stage|\bstages? (\d|out\b)|(every|the) stage\b|\|---')
+        self.assertNotIn('model: fable', rules)
+        self.assertNotIn('### Fable stages', readme)
+        self.assertEqual(readme.count('**The Fable stages, parked:**'), 1)
 
     def test_the_rules_dispatch_the_summariser_after_the_run_record(self):
         rules = read('claude-md/agentic-workflow.md')
@@ -274,7 +273,10 @@ class AgentFiles(unittest.TestCase):
 
     def test_the_readme_names_the_design_and_plan_effort(self):
         text = read('README.md')
-        for must in ('| Design and plan | main session | Opus | `medium` |', '| Opus at `medium` |',
+        for must in ('| Design and plan | main session | Opus | `medium` |',
+                     '| Plan review | `plan-reviewer` | Opus | `high` |',
+                     '| Task review | `task-reviewer` | Sonnet | `high` |',
+                     "| Final review, and the Small path's reviewer | `final-reviewer` | Opus | `xhigh`; `max` in risk areas |",
                      '| Round 3 from `implementer` | `implementer-escalated` | Opus | `xhigh` |'):
             with self.subTest(must=must):
                 self.assertIn(must, text)
@@ -298,13 +300,6 @@ class AgentFiles(unittest.TestCase):
         for must in ('--link', 'node_modules', '--test-file', '--repo', '--timeout'):
             with self.subTest(must=must):
                 self.assertIn(must, text)
-
-    def test_section_defines_other_main_sessions(self):
-        # The stage table's column needs a definition outside the table itself.
-        text = read('claude-md/agentic-workflow.md')
-        definitions = [line for line in text.splitlines() if 'Other main sessions' in line and not line.startswith('|')]
-        self.assertEqual(len(definitions), 1)
-        self.assertIn('Small path', definitions[0])
 
     def test_section_runs_scripts_with_the_system_python(self):
         # The scripts are installed without the executable bit, and the global constraint is /usr/bin/python3 -I.

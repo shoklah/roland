@@ -257,7 +257,7 @@ FIX_ROUND_SUBJECT = 'fix: address review findings'
 SCHEMA = {
     'schema': 'int, record format: 12; a record without it is 1',
     'date': 'ISO 8601 time the run finished',
-    'started': 'ISO 8601 time the session named the run\'s path and stage, in its first message',
+    'started': 'ISO 8601 time the session named the run\'s path, in its first message',
     'project': 'absolute path of the project',
     'branch': 'branch the run worked on',
     'base': 'commit the branch started from',
@@ -278,7 +278,7 @@ SCHEMA = {
                   'search-record printed it, or "not a new kit" for a design that adds no kit or stack (schema 12)',
     'archive': 'path of the run\'s ledger in the archive, or absent',
     'risk_area': 'bool',
-    'stage': 'Fable stage: "1", "2", "3" or "out"',
+    'stage': 'Fable stage: "1", "2", "3" or "out"; left out while the stages are parked (since claude-workflow#116)',
     'advisor': 'bool, advisor on during the run',
     'fable_start': 'int, weekly Fable percentage at start',
     'fable_end': 'int, weekly Fable percentage at end',
@@ -458,13 +458,19 @@ CHANGES = (('2026-11-09', 'Parallel waves', 'claude-workflow#3'),
            ('2026-12-22', 'Run and change summaries offered', 'claude-workflow#108'),
            ('2026-12-22', 'Only the widest due summary is offered', 'claude-workflow#109'),
            ('2026-12-23', 'Every run and change gets a recorded summary', 'claude-workflow#110'),
-           ('2026-12-25', 'Design, plan and round 3 on Opus; stage 2 final review at xhigh', 'claude-workflow#115'))
+           ('2026-12-25', 'Design, plan and round 3 on Opus; stage 2 final review at xhigh', 'claude-workflow#115'),
+           ('2026-12-26', 'Review seats on Opus and Sonnet; the Fable stages parked', 'claude-workflow#116'))
 CHANGE_DAYS = {ref: day for day, _, ref in CHANGES}
 # Seats that moved, by agent: (the last UTC day of the old pin, its model, its effort). A dispatch on or before that
-# day passes on the old pin too, since the check reads today's pins. A seat a stage override ran on another model has a
-# row for that one too. A row is never removed.
+# day passes on the old pin too, since the check reads today's pins, but a Fable row doesn't cover a run whose recorded
+# stage had moved the seat off Fable. A seat a stage override ran on another model has a row for that one too. A row is
+# never removed.
 PAST_PINS = {'final-reviewer': [(CHANGE_DAYS['claude-workflow#22'], 'fable', 'high'),
-                                (CHANGE_DAYS['claude-workflow#49'], 'opus', 'high')],
+                                (CHANGE_DAYS['claude-workflow#49'], 'opus', 'high'),
+                                (CHANGE_DAYS['claude-workflow#116'], 'fable', 'high'),
+                                (CHANGE_DAYS['claude-workflow#116'], 'opus', 'high')],
+             'plan-reviewer': [(CHANGE_DAYS['claude-workflow#116'], 'fable', 'high')],
+             'task-reviewer': [(CHANGE_DAYS['claude-workflow#116'], 'opus', 'high')],
              'implementer': [(CHANGE_DAYS['claude-workflow#28'], 'opus', 'high')],
              'implementer-escalated': [(CHANGE_DAYS['claude-workflow#115'], 'fable', 'high'),
                                        (CHANGE_DAYS['claude-workflow#115'], 'opus', 'high')],
@@ -480,6 +486,9 @@ STAGES_BY_PACE_FROM = CHANGE_DAYS['claude-workflow#57']
 PLAN_EFFORT_FROM = CHANGE_DAYS['claude-workflow#67']
 # OPUS_SEATS_FROM, the day the stage 1 plan seat moved to Opus, is copied in tests/test_report.py: keep them the same.
 OPUS_SEATS_FROM = CHANGE_DAYS['claude-workflow#115']
+# REPLAY_SEATS_FROM, the day the review seats left Fable and the stages were parked, is copied in
+# tests/test_report.py: keep them the same.
+REPLAY_SEATS_FROM = CHANGE_DAYS['claude-workflow#116']
 # LEAN_START_FROM, the day agents started lean and read the project rules first, is copied in tests/test_report.py:
 # keep them the same. A dispatch after that day (the day's earlier ones ran before the install) is warned when its
 # start is over START_CAP tokens, or, when its agent is one of RULES_READERS, whose bodies tests/test_workflow_files.py
@@ -689,9 +698,10 @@ SKILL_OUTCOMES = {'brainstorming': 'spec', 'writing-plans': 'plan', 'simplify': 
 # The stage table's model and effort for a run's main session, by the record's path and stage; None is the owner's
 # choice. PAST_RECOMMENDED is the table before STAGES_BY_PACE_FROM, PACE_RECOMMENDED the table from it until
 # PLAN_EFFORT_FROM, when the plan seat gained its effort, PLAN_EFFORT_RECOMMENDED the table from then until
-# OPUS_SEATS_FROM, when the stage 1 plan seat moved to Opus, and RECOMMENDED the table since; stage_tables says which a
-# run's day reads. A difference is counted; from STAGES_BY_PACE_FROM, a main session on Fable where its stage, from 2
-# on, calls for Opus is warned.
+# OPUS_SEATS_FROM, when the stage 1 plan seat moved to Opus, OPUS_SEATS_RECOMMENDED the table from then until
+# REPLAY_SEATS_FROM, and RECOMMENDED the table since, with the stages parked: every stage reads the same, and
+# model_totals judges a run that recorded none as stage 1; stage_tables says which a run's day reads. A difference is
+# counted; from STAGES_BY_PACE_FROM, a main session on Fable where its stage, from 2 on, calls for Opus is warned.
 PAST_RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
                     'plan': {'1': 'fable', '2': 'fable', '3': 'opus', 'out': 'opus'},
                     'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
@@ -701,12 +711,16 @@ PACE_RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium')
 PLAN_EFFORT_RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
                            'plan': {'1': 'fable/medium', '2': 'opus/medium', '3': 'opus/medium', 'out': 'opus/medium'},
                            'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
+OPUS_SEATS_RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
+                          'plan': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
+                          'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
 RECOMMENDED = {'full': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
                'plan': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium'),
-               'small': {'1': None, '2': 'opus', '3': 'opus', 'out': 'opus'}}
+               'small': dict.fromkeys(('1', '2', '3', 'out'), 'opus/medium')}
 # Each stage table with its install day, oldest first; the first has none.
 STAGE_TABLES = ((None, PAST_RECOMMENDED), (STAGES_BY_PACE_FROM, PACE_RECOMMENDED),
-                (PLAN_EFFORT_FROM, PLAN_EFFORT_RECOMMENDED), (OPUS_SEATS_FROM, RECOMMENDED))
+                (PLAN_EFFORT_FROM, PLAN_EFFORT_RECOMMENDED), (OPUS_SEATS_FROM, OPUS_SEATS_RECOMMENDED),
+                (REPLAY_SEATS_FROM, RECOMMENDED))
 JSON_VERSION = 1
 CACHE_VERSION = 24
 STATE_VERSION = 1
@@ -3249,6 +3263,7 @@ def check_steps(run, dispatches, events, pins):
     after = not any(table is PAST_RECOMMENDED for table in tables)
     mapped = {'2': '3', '3': 'out'}.get(raw, raw)
     stages = tuple(raw if table is PAST_RECOMMENDED else mapped for table in tables)
+    off_fable = after and raw in ('2', '3', 'out')   # the stage moved its seats off Fable
     run_day = run['_time'].date().isoformat() if run['_time'] is not None else None
     no_rules = lacks_rules(run)
     for d, step in zip(dispatches, dispatch_steps(run, dispatches)):
@@ -3259,28 +3274,35 @@ def check_steps(run, dispatches, events, pins):
             continue
         sub_tr = sub_usage(sub)
         model, effort = ran_on(sub_tr)
-        # The overrides the stage allows, in the old stage names: an explicit model in stage 3 or Out, final-reviewer's
-        # seats (Opus at xhigh in Out, and in stage 3 for a dispatch from OPUS_SEATS_FROM on, Fable outside Out at xhigh
-        # passed in a risk area, and Fable at high as a pair's second half) and, for a dispatch on or before the day a
-        # seat moved, the agent's old pin from PAST_PINS. A model or effort the transcript doesn't show passes.
+        # The overrides the stage allows, in the old stage names: up to and on REPLAY_SEATS_FROM, an explicit model in
+        # stage 3 or Out; final-reviewer's seats (Opus at xhigh in Out, and in stage 3 for a dispatch from
+        # OPUS_SEATS_FROM on, in a risk area Fable outside Out at xhigh passed up to and on REPLAY_SEATS_FROM and Opus at
+        # max passed from it on in any stage, and Fable at high as a pair's second half); and, for a dispatch on or
+        # before the day a seat moved, the agent's old pin from PAST_PINS, but a Fable one only when the recorded stage
+        # left the seat on Fable. A model or effort the transcript doesn't show passes.
         final = agent == 'final-reviewer'
         fable = on_model(model or '', 'fable')
         day = d['time'][:10] if d['time'] else run_day
+        staged = day is None or day <= REPLAY_SEATS_FROM   # the stages were still read
         effort_ok = not effort or not pin['effort'] or effort == pin['effort']
         model_ok = (not model or not pin['model'] or on_model(model, pin['model'])
-                    or bool(inp.get('model')) and any(stage in ('3', 'out') for stage in stages))
+                    or staged and bool(inp.get('model')) and any(stage in ('3', 'out') for stage in stages))
         opus_seat = day is None or day >= OPUS_SEATS_FROM
-        seat_ok = final and any((stage == 'out' or stage == '3' and opus_seat) and effort == 'xhigh'
-                                and (not model or on_model(model, 'opus'))
-                                or fable and stage != 'out' and run.get('risk_area') is True
-                                and inp.get('effort') == effort == 'xhigh'
-                                or fable and d['pair'] and effort == 'high' for stage in stages)
+        risk = run.get('risk_area') is True
+        max_seat = day is None or day >= REPLAY_SEATS_FROM
+        opus = not model or on_model(model, 'opus')
+        max_ok = risk and max_seat and opus and inp.get('effort') == effort == 'max'
+        seat_ok = final and (max_ok or any((stage == 'out' or stage == '3' and opus_seat) and effort == 'xhigh' and opus
+                                           or fable and stage != 'out' and risk and staged
+                                           and inp.get('effort') == effort == 'xhigh'
+                                           or fable and d['pair'] and effort == 'high' for stage in stages))
         fits = model_ok and effort_ok or seat_ok
         # From stage 2 on, a Fable-pinned agent is moved off Fable, so one that ran on Fable passes only on a seat.
-        moved = after and raw in ('2', '3', 'out') and on_model(pin['model'] or '', 'fable') and fable
+        moved = off_fable and on_model(pin['model'] or '', 'fable') and fable
         if moved:
             fits = seat_ok
-        old_ok = any(day is not None and day <= last and not off_request(model, effort, old_model, old_effort)
+        old_ok = any(day is not None and day <= last and not (off_fable and old_model == 'fable')
+                     and not off_request(model, effort, old_model, old_effort)
                      for last, old_model, old_effort in PAST_PINS.get(agent, ()))
         if not (fits or old_ok):
             why = f', but stage {raw} moves it to opus' if moved else ''
@@ -4619,8 +4641,11 @@ def model_totals(runs, entries):
         actual = f"{model or '-'}/{effort or '-'}"
         row['actual'][actual] = row['actual'].get(actual, 0) + 1
         stage, path = field(r, 'stage', str, None), field(r, 'path', str, None)
+        day = stage_day(r)
+        if stage is None and day is not None and day >= REPLAY_SEATS_FROM:
+            stage = '1'   # the stages are parked
         row['differs'] += all(off_request(model, effort, *stage_cell(table, path, stage))
-                              for table in stage_tables(stage_day(r)))
+                              for table in stage_tables(day))
     return {'agents': agents, 'main': main}
 
 

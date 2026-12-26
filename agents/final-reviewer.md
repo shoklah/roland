@@ -1,8 +1,8 @@
 ---
 name: final-reviewer
 description: Fresh review of a whole branch after simplify, for the Full path's final review and the Small path's one reviewer.
-model: fable
-effort: high
+model: opus
+effort: xhigh
 tools: Read, Bash, WebFetch, mcp__Claude_Browser__*
 omitClaudeMd: true
 skills:

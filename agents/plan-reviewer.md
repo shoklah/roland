@@ -1,7 +1,7 @@
 ---
 name: plan-reviewer
 description: One-pass review of an implementation plan against its spec and the repo, before the owner approves the plan.
-model: fable
+model: opus
 effort: high
 tools: Read, Bash, WebFetch, mcp__Claude_Browser__*
 omitClaudeMd: true

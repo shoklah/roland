@@ -1,7 +1,7 @@
 ---
 name: task-reviewer
 description: Fresh review of one implemented plan task, after its automated checks pass.
-model: opus
+model: sonnet
 effort: high
 tools: Read, Bash, WebFetch, mcp__Claude_Browser__*
 omitClaudeMd: true
